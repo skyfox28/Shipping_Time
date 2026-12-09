@@ -9,9 +9,10 @@ queries and their sheets, the Exclusions sheet, and rebuilds everything else:
 
   * Power Query `Camions_PQ`: one row per truck, full date + time, computed from
     LIKP_DATA and VTTK_DATA (M code in pq_model.py), loaded to sheet Camions
-    (table TblCamions) with calculated columns that depend on Paramètres;
+    (table TblCamions, query columns only) with formula columns on its right
+    that depend on Paramètres;
   * list queries (créneaux, semaines, caristes, transporteurs) loaded to the
-    stats sheets, whose calculated columns follow the slicers (SUBTOTAL);
+    stats sheets, whose formula columns follow the slicers (SUBTOTAL);
   * Paramètres (slot length, tolerance, valid measure range, objectives);
   * hidden _Calc sheet (indicators and chart data) and the Dashboard.
 
@@ -29,7 +30,7 @@ import tempfile
 import uuid
 import zipfile
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
 import pandas as pd
 from openpyxl.utils import get_column_letter as col
@@ -144,37 +145,72 @@ def add_dxfs(sb, colors):
 
 
 # ================================================================ query tables
-def query_table_parts(tmp, sb, *, part, table_no, table_id, tname, qt_no, conn_id, qname, data, calc, styles,
-                      widths, tab, hstyle, title_rows=None):
-    """Write a worksheet holding one query table at A1.
+# The Power Query tables hold the query output only (exactly like the tables
+# Excel creates itself). The calculation columns sit right of each table as
+# ordinary formulas pre-filled down to CAP rows. Formulas are written with
+# table-like references (Tbl[[#This Row],[Col]] / Tbl[Col]); resolve() turns
+# them into plain cell references / fixed ranges.
+CAP = {"TblCamions": 5000, "TblCreneaux": 40, "TblSemaines": 260, "TblCaristes": 150, "TblTransporteurs": 150}
+PSEUDO = {}   # table -> (sheet, {column: letter}, last row)
 
-    data: list of column names (query output), with rows = list of lists
-    calc: list of (name, formula) calculated columns (formula without '=')
-    styles: {column name: xf id}
-    """
+THIS_RE = re.compile(r"(Tbl\w+)\[\[#This Row\],\[([^\]]+)\]\]")
+COL_RE = re.compile(r"(Tbl\w+)\[(?:\[)?([^\[\]]+)\]?\]")
+
+
+def resolve(formula, row):
+    def this_(m):
+        t, c = m.group(1), m.group(2)
+        _sh, cols, _last = PSEUDO[t]
+        return f"${cols[c]}{row}"
+
+    def col_(m):
+        t, c = m.group(1), m.group(2)
+        sh, cols, last = PSEUDO[t]
+        return f"{sh}!${cols[c]}$2:${cols[c]}${last}"
+    f = THIS_RE.sub(this_, formula)
+    return COL_RE.sub(col_, f)
+
+
+def resolve_sheet_xml(xml):
+    def cell(m):
+        row = int(m.group(1))
+        return re.sub(r"<f>(.*?)</f>", lambda g: "<f>" + escape(resolve(unescape(g.group(1)), row)) + "</f>",
+                      m.group(0), flags=re.S)
+    xml = re.sub(r'<c r="[A-Z]+(\d+)"[^>]*(?<!/)>.*?</c>', cell, xml, flags=re.S)
+    return re.sub(r"<formula>(.*?)</formula>", lambda g: "<formula>" + escape(resolve(unescape(g.group(1)), 1))
+                  + "</formula>", xml, flags=re.S)
+
+
+def uid():
+    return "{" + str(uuid.uuid4()).upper() + "}"
+
+
+def query_table_parts(tmp, sb, *, part, sheet, table_no, table_id, tname, qt_no, conn_id, qname, data, calc, styles,
+                      widths, tab, hstyle, cstyle):
+    """Worksheet with one query table at A1 (query columns only) + calculation columns on its right."""
     names, rows = data
     allc = names + [n for n, _ in calc]
-    ncol, nrow = len(allc), len(rows)
+    ncol, nrow, nd = len(allc), len(rows), len(names)
     last = max(nrow + 1, 2)
-    rng = f"A1:{col(ncol)}{last}"
+    cap = CAP[tname] + 1
+    rng = f"A1:{col(nd)}{last}"
+    PSEUDO[tname] = (sheet, {n: col(j) for j, n in enumerate(allc, 1)}, cap)
     sh = Sheet()
     for j, n in enumerate(allc, 1):
-        sh.set(f"{col(j)}1", n, hstyle)
+        sh.set(f"{col(j)}1", n, hstyle if j <= nd else cstyle)
     for i, r in enumerate(rows, 2):
         for j, n in enumerate(names, 1):
             v = serial(r[j - 1])
             sh.set(f"{col(j)}{i}", v if v is not None else None, styles.get(n))
-        for j, (n, f) in enumerate(calc, len(names) + 1):
-            sh.set(f"{col(j)}{i}", "=" + f, styles.get(n))
-    if nrow == 0:
-        for j, n in enumerate(allc, 1):
-            sh.set(f"{col(j)}2", None, styles.get(n))
+    for i in range(2, cap + 1):
+        for j, (n, f) in enumerate(calc, nd + 1):
+            sh.set(f"{col(j)}{i}", f'=IF($A{i}="","",{f})', styles.get(n))
     cols = "".join(f'<col min="{j}" max="{j}" width="{widths.get(n, 14)}" customWidth="1"'
                    + (f' style="{styles[n]}"' if n in styles else "") + "/>" for j, n in enumerate(allc, 1))
     sv = ('<sheetView zoomScale="90" zoomScaleNormal="90" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" '
           'activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView>')
     xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-           f'<worksheet {WS_NS}><sheetPr><tabColor rgb="{tab}"/></sheetPr><dimension ref="{rng}"/>'
+           f'<worksheet {WS_NS}><sheetPr><tabColor rgb="{tab}"/></sheetPr><dimension ref="A1:{col(ncol)}{cap}"/>'
            f'<sheetViews>{sv}</sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols>'
            f'<sheetData>{sh.rows_xml()}</sheetData>'
            '<pageMargins left="0.3" right="0.3" top="0.4" bottom="0.4" header="0.2" footer="0.2"/>'
@@ -186,34 +222,31 @@ def query_table_parts(tmp, sb, *, part, table_no, table_id, tname, qt_no, conn_i
         'package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
         f'relationships/table" Target="../tables/table{table_no}.xml"/></Relationships>', encoding="utf-8")
 
-    tcols = []
-    for j, n in enumerate(allc, 1):
-        f = dict(calc).get(n)
-        cf = f"<calculatedColumnFormula>{escape(f)}</calculatedColumnFormula>" if f else ""
-        tcols.append(f'<tableColumn id="{j}" uniqueName="{j}" name="{escape(n)}" queryTableFieldId="{j}">{cf}</tableColumn>')
+    tu = uid()
+    tcols = "".join(f'<tableColumn id="{j}" xr3:uid="{uid()}" uniqueName="{j}" name="{escape(n)}" '
+                    f'queryTableFieldId="{j}"/>' for j, n in enumerate(names, 1))
     (tmp / "xl" / "tables" / f"table{table_no}.xml").write_text(
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/'
-        f'spreadsheetml/2006/main" id="{table_id}" name="{tname}" displayName="{tname}" ref="{rng}" '
-        f'tableType="queryTable" totalsRowShown="0"><autoFilter ref="{rng}"/><tableColumns count="{ncol}">'
-        + "".join(tcols) + '</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" '
-        'showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>', encoding="utf-8")
+        'spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'mc:Ignorable="xr xr3" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" '
+        'xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3" '
+        f'id="{table_id}" xr:uid="{tu}" name="{tname}" displayName="{tname}" ref="{rng}" tableType="queryTable" '
+        f'totalsRowShown="0"><autoFilter ref="{rng}" xr:uid="{tu}"/><tableColumns count="{nd}">{tcols}'
+        '</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" '
+        'showRowStripes="1" showColumnStripes="0"/></table>', encoding="utf-8")
     (tmp / "xl" / "tables" / "_rels" / f"table{table_no}.xml.rels").write_text(
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/'
         'package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
         f'relationships/queryTable" Target="../queryTables/queryTable{qt_no}.xml"/></Relationships>', encoding="utf-8")
-    fields = []
-    for j, n in enumerate(allc, 1):
-        if j <= len(names):
-            fields.append(f'<queryTableField id="{j}" name="{escape(n)}" tableColumnId="{j}"/>')
-        else:
-            fields.append(f'<queryTableField id="{j}" dataBound="0" tableColumnId="{j}"/>')
-    ub = f' unboundColumnsRight="{len(calc)}"' if calc else ""
+    fields = "".join(f'<queryTableField id="{j}" name="{escape(n)}" tableColumnId="{j}"/>' for j, n in enumerate(names, 1))
     (tmp / "xl" / "queryTables" / f"queryTable{qt_no}.xml").write_text(
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<queryTable xmlns="http://schemas.openxmlformats.org/'
-        f'spreadsheetml/2006/main" name="DonnéesExternes_{conn_id}" connectionId="{conn_id}" autoFormatId="16" '
+        'spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'mc:Ignorable="xr16" xmlns:xr16="http://schemas.microsoft.com/office/spreadsheetml/2017/revision16" '
+        f'name="DonnéesExternes_{conn_id}" connectionId="{conn_id}" xr16:uid="{uid()}" autoFormatId="16" '
         'applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" '
-        f'applyAlignmentFormats="0" applyWidthHeightFormats="0"><queryTableRefresh nextId="{ncol + 1}"{ub}>'
-        f'<queryTableFields count="{ncol}">' + "".join(fields) + "</queryTableFields></queryTableRefresh></queryTable>",
+        f'applyAlignmentFormats="0" applyWidthHeightFormats="0"><queryTableRefresh nextId="{nd + 1}">'
+        f'<queryTableFields count="{nd}">{fields}</queryTableFields></queryTableRefresh></queryTable>',
         encoding="utf-8")
     return rng
 
@@ -225,6 +258,7 @@ def table_styles(sb):
     for name, fmt in [("txt", "General"), ("date", DATE), ("dtm", DTM), ("int", "0"), ("min", MIN),
                       ("smin", SMIN2), ("pct", PCT), ("flag", "0")]:
         k[name] = sb.xf(10, color=BLACK, fmt=fmt, halign=None if name == "txt" else "center")
+    k["chead"] = sb.xf(10, True, color="FFFFFFFF", fill="FF6B7280", halign="center", wrap=True)
     k["grey"] = sb.xf(9, color="FF9CA3AF", fmt="0.00000", halign="center")
     return k
 
@@ -258,7 +292,7 @@ def camions_sheet(tmp, sb, cam):
                            f'N({r("Fin vers sortie (min)")})<-5),"Sortie march. avant fin","OK")))))))'),
         ("Rang hors", f'IF(AND({r("Visible")}=1,{r("Statut créneau")}="Hors créneau"),'
                       f'{r("Dépassement (min)")}+ROW()/100000,"")'),
-        ("Visible", f'SUBTOTAL(103,{r("Clé")})'),
+        ("Visible", f'SUBTOTAL(103,{r("Clé")})'),  # row hidden by a slicer -> 0
     ]
     k = table_styles(sb)
     st = {"Date": k["date"], "Lundi": k["date"], "Heure créneau": k["int"], "Début prévu": k["dtm"],
@@ -276,9 +310,9 @@ def camions_sheet(tmp, sb, cam):
          "Process (min)": 9, "Exclu": 6, "Statut créneau": 18, "Cause": 16, "Statut données": 22, "Rang hors": 8,
          "Visible": 7}
     rows = cam[PQ.CAMIONS_COLS].astype(object).where(cam[PQ.CAMIONS_COLS].notna(), None).values.tolist()
-    return query_table_parts(tmp, sb, part="sheet2.xml", table_no=10, table_id=10, tname=CAM, qt_no=3, conn_id=3,
+    return query_table_parts(tmp, sb, part="sheet2.xml", sheet="Camions", table_no=10, table_id=10, tname=CAM, qt_no=3, conn_id=3,
                              qname="Camions_PQ", data=(PQ.CAMIONS_COLS, rows), calc=calc, styles=st, widths=w,
-                             tab="FF338CED", hstyle=k["head"])
+                             tab="FF338CED", hstyle=k["head"], cstyle=k["chead"])
 
 
 def creneau_sheet(tmp, sb, values):
@@ -307,9 +341,9 @@ def creneau_sheet(tmp, sb, values):
           "Démarrage moyen (min)": k["smin"], "Démarrage tardif": k["int"], "Chargement long": k["int"],
           "Ordre": k["int"]}
     w = {"Cause dominante": 18, "Démarrage moyen (min)": 13}
-    return query_table_parts(tmp, sb, part="sheet3.xml", table_no=11, table_id=11, tname=T, qt_no=4, conn_id=4,
+    return query_table_parts(tmp, sb, part="sheet3.xml", sheet="CreneauStats", table_no=11, table_id=11, tname=T, qt_no=4, conn_id=4,
                              qname="Liste_Creneaux", data=(["Heure"], values), calc=calc, styles=st, widths=w,
-                             tab="FF0AAC23", hstyle=k["head"])
+                             tab="FF0AAC23", hstyle=k["head"], cstyle=k["chead"])
 
 
 def semaine_sheet(tmp, sb, values):
@@ -333,12 +367,12 @@ def semaine_sheet(tmp, sb, values):
     st = {"Semaine": k["txt"], "Lundi": k["date"], "Camions": k["int"], "Dans le créneau": k["int"], "Toléré": k["int"],
           "Hors créneau": k["int"], "% respect": k["pct"], "TC moyen (min)": k["min"], "% < seuil": k["pct"],
           "Démarrage moyen (min)": k["smin"], "Ordre": k["date"]}
-    return query_table_parts(tmp, sb, part="sheet4.xml", table_no=12, table_id=12, tname=T, qt_no=5, conn_id=5,
+    return query_table_parts(tmp, sb, part="sheet4.xml", sheet="SemaineStats", table_no=12, table_id=12, tname=T, qt_no=5, conn_id=5,
                              qname="Liste_Semaines", data=(["Semaine", "Lundi"], values), calc=calc, styles=st,
-                             widths={"Démarrage moyen (min)": 13}, tab="FF0AAC23", hstyle=k["head"])
+                             widths={"Démarrage moyen (min)": 13}, tab="FF0AAC23", hstyle=k["head"], cstyle=k["chead"])
 
 
-def people_sheet(tmp, sb, values, *, who, T, part, table_no, qt_no, conn_id, qname):
+def people_sheet(tmp, sb, values, *, who, T, part, sheet, table_no, qt_no, conn_id, qname):
     r = lambda c: this(T, c)  # noqa: E731
     by = f'{C(who)},{r(who)},{BASE}'
     calc = [
@@ -357,10 +391,10 @@ def people_sheet(tmp, sb, values, *, who, T, part, table_no, qt_no, conn_id, qna
     st = {who: k["txt"], "Camions": k["int"], "TC moyen (min)": k["min"], "% < seuil": k["pct"],
           "Démarrage moyen (min)": k["smin"], "Hors créneau": k["int"], "% respect": k["pct"],
           "Mesures à vérifier": k["int"], "Rang": k["grey"]}
-    return query_table_parts(tmp, sb, part=part, table_no=table_no, table_id=table_no, tname=T, qt_no=qt_no,
+    return query_table_parts(tmp, sb, part=part, sheet=sheet, table_no=table_no, table_id=table_no, tname=T, qt_no=qt_no,
                              conn_id=conn_id, qname=qname, data=([who], values), calc=calc, styles=st,
                              widths={who: 16, "Démarrage moyen (min)": 13, "Mesures à vérifier": 11},
-                             tab="FF6A4CE2", hstyle=k["head"])
+                             tab="FF6A4CE2", hstyle=k["head"], cstyle=k["chead"])
 
 
 def params_sheet(tmp, sb):
@@ -496,7 +530,7 @@ def calc_sheet(tmp, sb):
         ("K_NTr", "Transporteurs actifs", 'COUNTIFS(TblTransporteurs[Camions],">0")'),
         ("K_NL", "Lignes LIKP", "ROWS(LIKP_DATA[Livraison])"),
         ("K_NV", "Lignes VTTK", "ROWS(VTTK_DATA[Nº du transport])"),
-        ("K_NCam", "Camions (toutes données)", f"ROWS({C('Clé')})"),
+        ("K_NCam", "Camions (toutes données)", f"COUNTA({C('Clé')})"),
         ("K_LastW", "Dernière semaine (lundi)", f'_xlfn.MAXIFS({C("Lundi")},{C("Visible")},1,{C("Fin réelle")},">0")'),
         ("K_W", "Dernière semaine (libellé)", 'IFERROR(INDEX(TblSemaines[Semaine],MATCH(K_LastW,TblSemaines[Lundi],0)),"—")'),
         ("K_WResp", "Respect dernière semaine", 'IFERROR(INDEX(TblSemaines[% respect],MATCH(K_LastW,TblSemaines[Lundi],0)),"")'),
@@ -1104,15 +1138,18 @@ def main(src, dst):
     rng["CreneauStats"] = creneau_sheet(tmp, sb, lists["Liste_Creneaux"])
     rng["SemaineStats"] = semaine_sheet(tmp, sb, [[a, b] for a, b in lists["Liste_Semaines"]])
     rng["CaristeStats"] = people_sheet(tmp, sb, lists["Liste_Caristes"], who="Cariste", T="TblCaristes",
-                                       part="sheet5.xml", table_no=13, qt_no=6, conn_id=6, qname="Liste_Caristes")
+                                       part="sheet5.xml", sheet="CaristeStats", table_no=13, qt_no=6, conn_id=6, qname="Liste_Caristes")
     rng["TransporteurStats"] = people_sheet(tmp, sb, lists["Liste_Transporteurs"], who="Transporteur",
-                                            T="TblTransporteurs", part="sheet6.xml", table_no=14, qt_no=7, conn_id=7,
+                                            T="TblTransporteurs", part="sheet6.xml", sheet="TransporteurStats", table_no=14, qt_no=7, conn_id=7,
                                             qname="Liste_Transporteurs")
     knames = calc_sheet(tmp, sb)
     guide_sheet(tmp, sb)
     last_row = dashboard(tmp, sb, dx)
     sb.save()
     ct_charts, seg_names = charts_drawing_slicers(tmp)
+    for pp in ("sheet1.xml", "sheet2.xml", "sheet3.xml", "sheet4.xml", "sheet5.xml", "sheet6.xml", "sheet12.xml"):
+        f = ws / pp
+        f.write_text(resolve_sheet_xml(f.read_text(encoding="utf-8")), encoding="utf-8")
 
     # --- connections
     p = tmp / "xl" / "connections.xml"
