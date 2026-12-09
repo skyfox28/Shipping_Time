@@ -1,0 +1,1240 @@
+"""Shipping Loading dashboard, version 3 (Power Query based).
+
+Usage:
+    python tools/build_dashboard_v3.py <source.xlsx> <output.xlsx>
+
+<source.xlsx> is the workbook that holds the LIKP_DATA / VTTK_DATA Power Query
+tables (Excel's own file, with the DataMashup). The output keeps those two
+queries and their sheets, the Exclusions sheet, and rebuilds everything else:
+
+  * Power Query `Camions_PQ`: one row per truck, full date + time, computed from
+    LIKP_DATA and VTTK_DATA (M code in pq_model.py), loaded to sheet Camions
+    (table TblCamions) with calculated columns that depend on Paramètres;
+  * list queries (créneaux, semaines, caristes, transporteurs) loaded to the
+    stats sheets, whose calculated columns follow the slicers (SUBTOTAL);
+  * Paramètres (slot length, tolerance, valid measure range, objectives);
+  * hidden _Calc sheet (indicators and chart data) and the Dashboard.
+
+The query tables are shipped already filled (computed by pq_model.camions,
+which mirrors the M code); Excel refreshes them on open (refreshOnLoad).
+"""
+import base64
+import datetime as dt
+import io
+import re
+import shutil
+import struct
+import sys
+import tempfile
+import uuid
+import zipfile
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+import pandas as pd
+from openpyxl.utils import get_column_letter as col
+
+sys.path.insert(0, str(Path(__file__).parent))
+import dashboard_v2 as V2  # noqa: E402
+import pq_model as PQ  # noqa: E402
+
+StyleBook, Sheet, WS_NS = V2.StyleBook, V2.Sheet, V2.WS_NS
+BG, CARD, CARD2, LINE, TXT, TXT2, BLUE = V2.BG, V2.CARD, V2.CARD2, V2.LINE, V2.TXT, V2.TXT2, V2.BLUE
+GOOD, WARN, CRIT = V2.GOOD, V2.WARN, V2.CRIT
+ORANGE = "FFE76624"
+GREY = "FF9CA3AF"
+DUR, SMIN, PCT, INT = V2.DUR, V2.SMIN, V2.PCT, V2.INT
+MIN = '0" min"'
+SMIN2 = '+0" min";-0" min";0" min"'
+DATE = "dd/mm/yyyy"
+DTM = "dd/mm/yy hh:mm"
+BLACK = "FF111827"
+
+NCR = 14   # slot rows on the dashboard
+NW = 12    # weeks in the trend
+NK = 10    # top caristes / transporteurs
+NH = 15    # top trucks hors créneau
+
+EPOCH = dt.datetime(1899, 12, 30)
+
+# sheet order: (name, part, state)
+SHEETS = [
+    ("Dashboard", "sheet1.xml", None),
+    ("Mode_emploi", "sheet11.xml", None),
+    ("Paramètres", "sheet7.xml", None),
+    ("Camions", "sheet2.xml", None),
+    ("CreneauStats", "sheet3.xml", None),
+    ("SemaineStats", "sheet4.xml", None),
+    ("CaristeStats", "sheet5.xml", None),
+    ("TransporteurStats", "sheet6.xml", None),
+    ("Exclusions", "sheet8.xml", None),
+    ("LIKP_DATA", "sheet9.xml", None),
+    ("VTTK_DATA", "sheet10.xml", None),
+    ("_Calc", "sheet12.xml", "hidden"),
+]
+IDX = {n: i for i, (n, _, _) in enumerate(SHEETS)}
+
+PARAMS = [  # name, label, value, unit, explanation, number format
+    ("Param_DureeCreneau", "Durée d'un créneau", 120, "min",
+     "Utilisée quand le bon VTTK n'a pas d'heure de fin planifiée (sinon : fin planifiée VTTK).", "0"),
+    ("Param_Tolerance", "Tolérance de dépassement", 20, "min",
+     "Fin réelle jusqu'à X min après la fin du créneau = « Dépassement toléré » (compté comme respecté).", "0"),
+    ("Param_TCMin", "Temps de chargement minimum valide", 2, "min",
+     "En dessous : saisie suspecte (début = fin), exclue des moyennes.", "0"),
+    ("Param_TCMax", "Temps de chargement maximum valide", 180, "min",
+     "Au-dessus : saisie suspecte (oubli de clôture), exclue des moyennes.", "0"),
+    ("Param_EcartMax", "Écart max. début réel / heure prévue", 12, "h",
+     "Au-delà : camion « chargé un autre jour » → statut À vérifier, exclu du respect du créneau.", "0"),
+    ("Param_SeuilTC", "Seuil « chargement rapide »", 45, "min",
+     "Sert à l'indicateur « % de chargements < X min ».", "0"),
+    ("Param_ObjRespect", "Objectif respect du créneau", 0.85, "%",
+     "Vert si atteint.", "0%"),
+    ("Param_SeuilRespect", "Seuil d'alerte respect du créneau", 0.70, "%",
+     "Orange entre le seuil et l'objectif, rouge en dessous.", "0%"),
+    ("Param_ObjTC", "Objectif temps moyen de chargement", 35, "min",
+     "Vert si ≤ objectif, orange jusqu'à +25 %, rouge au-delà. Sert aussi à déterminer la cause d'un retard.", "0"),
+    ("Param_ObjPct45", "Objectif % chargements rapides", 0.85, "%",
+     "Vert si atteint, orange jusqu'à −15 pts, rouge en dessous.", "0%"),
+]
+
+
+# ================================================================ helpers
+def serial(x):
+    if x is None or (not isinstance(x, str) and pd.isna(x)):
+        return None
+    if isinstance(x, dt.datetime):
+        return (x - EPOCH).total_seconds() / 86400
+    if isinstance(x, dt.date):
+        return (dt.datetime.combine(x, dt.time()) - EPOCH).days
+    return x
+
+
+def this(t, c):
+    return f"{t}[[#This Row],[{c}]]"
+
+
+def ref(t, c):
+    return f"{t}[{c}]" if re.fullmatch(r"[\w ]+", c) else f"{t}[{c}]"
+
+
+CAM = "TblCamions"
+
+
+def C(c):
+    return f"{CAM}[{c}]"
+
+
+BASE = f"{C('Visible')},1,{C('Exclu')},0"
+
+
+def date_txt(x):
+    return f'TEXT(DAY({x}),"00")&"/"&TEXT(MONTH({x}),"00")&"/"&YEAR({x})'
+
+
+def dm(x):
+    return f'TEXT(DAY({x}),"00")&"/"&TEXT(MONTH({x}),"00")'
+
+
+def add_dxfs(sb, colors):
+    """Append font-colour dxfs; returns {color: dxfId}."""
+    out = {}
+    for c in colors:
+        out[c] = sb._append("dxfs", f'<dxf><font><b/><color rgb="{c}"/></font></dxf>')
+    return out
+
+
+# ================================================================ query tables
+def query_table_parts(tmp, sb, *, part, table_no, table_id, tname, qt_no, conn_id, qname, data, calc, styles,
+                      widths, tab, hstyle, title_rows=None):
+    """Write a worksheet holding one query table at A1.
+
+    data: list of column names (query output), with rows = list of lists
+    calc: list of (name, formula) calculated columns (formula without '=')
+    styles: {column name: xf id}
+    """
+    names, rows = data
+    allc = names + [n for n, _ in calc]
+    ncol, nrow = len(allc), len(rows)
+    last = max(nrow + 1, 2)
+    rng = f"A1:{col(ncol)}{last}"
+    sh = Sheet()
+    for j, n in enumerate(allc, 1):
+        sh.set(f"{col(j)}1", n, hstyle)
+    for i, r in enumerate(rows, 2):
+        for j, n in enumerate(names, 1):
+            v = serial(r[j - 1])
+            sh.set(f"{col(j)}{i}", v if v is not None else None, styles.get(n))
+        for j, (n, f) in enumerate(calc, len(names) + 1):
+            sh.set(f"{col(j)}{i}", "=" + f, styles.get(n))
+    if nrow == 0:
+        for j, n in enumerate(allc, 1):
+            sh.set(f"{col(j)}2", None, styles.get(n))
+    cols = "".join(f'<col min="{j}" max="{j}" width="{widths.get(n, 14)}" customWidth="1"'
+                   + (f' style="{styles[n]}"' if n in styles else "") + "/>" for j, n in enumerate(allc, 1))
+    sv = ('<sheetView zoomScale="90" zoomScaleNormal="90" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" '
+          'activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView>')
+    xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+           f'<worksheet {WS_NS}><sheetPr><tabColor rgb="{tab}"/></sheetPr><dimension ref="{rng}"/>'
+           f'<sheetViews>{sv}</sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols>'
+           f'<sheetData>{sh.rows_xml()}</sheetData>'
+           '<pageMargins left="0.3" right="0.3" top="0.4" bottom="0.4" header="0.2" footer="0.2"/>'
+           '<pageSetup paperSize="9" orientation="landscape" fitToHeight="0"/>'
+           '<tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>')
+    (tmp / "xl" / "worksheets" / part).write_text(xml, encoding="utf-8")
+    (tmp / "xl" / "worksheets" / "_rels" / f"{part}.rels").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/'
+        'package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        f'relationships/table" Target="../tables/table{table_no}.xml"/></Relationships>', encoding="utf-8")
+
+    tcols = []
+    for j, n in enumerate(allc, 1):
+        f = dict(calc).get(n)
+        cf = f"<calculatedColumnFormula>{escape(f)}</calculatedColumnFormula>" if f else ""
+        tcols.append(f'<tableColumn id="{j}" uniqueName="{j}" name="{escape(n)}" queryTableFieldId="{j}">{cf}</tableColumn>')
+    (tmp / "xl" / "tables" / f"table{table_no}.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/'
+        f'spreadsheetml/2006/main" id="{table_id}" name="{tname}" displayName="{tname}" ref="{rng}" '
+        f'tableType="queryTable" totalsRowShown="0"><autoFilter ref="{rng}"/><tableColumns count="{ncol}">'
+        + "".join(tcols) + '</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" '
+        'showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>', encoding="utf-8")
+    (tmp / "xl" / "tables" / "_rels" / f"table{table_no}.xml.rels").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/'
+        'package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        f'relationships/queryTable" Target="../queryTables/queryTable{qt_no}.xml"/></Relationships>', encoding="utf-8")
+    fields = []
+    for j, n in enumerate(allc, 1):
+        if j <= len(names):
+            fields.append(f'<queryTableField id="{j}" name="{escape(n)}" tableColumnId="{j}"/>')
+        else:
+            fields.append(f'<queryTableField id="{j}" dataBound="0" tableColumnId="{j}"/>')
+    ub = f' unboundColumnsRight="{len(calc)}"' if calc else ""
+    (tmp / "xl" / "queryTables" / f"queryTable{qt_no}.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<queryTable xmlns="http://schemas.openxmlformats.org/'
+        f'spreadsheetml/2006/main" name="DonnéesExternes_{conn_id}" connectionId="{conn_id}" autoFormatId="16" '
+        'applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" '
+        f'applyAlignmentFormats="0" applyWidthHeightFormats="0"><queryTableRefresh nextId="{ncol + 1}"{ub}>'
+        f'<queryTableFields count="{ncol}">' + "".join(fields) + "</queryTableFields></queryTableRefresh></queryTable>",
+        encoding="utf-8")
+    return rng
+
+
+# ================================================================ sheets
+def table_styles(sb):
+    k = {}
+    k["head"] = sb.xf(10, True, color="FFFFFFFF", fill="FF1F4E79", halign="center", wrap=True)
+    for name, fmt in [("txt", "General"), ("date", DATE), ("dtm", DTM), ("int", "0"), ("min", MIN),
+                      ("smin", SMIN2), ("pct", PCT), ("flag", "0")]:
+        k[name] = sb.xf(10, color=BLACK, fmt=fmt, halign=None if name == "txt" else "center")
+    k["grey"] = sb.xf(9, color="FF9CA3AF", fmt="0.00000", halign="center")
+    return k
+
+
+def camions_sheet(tmp, sb, cam):
+    T = CAM
+    r = lambda c: this(T, c)  # noqa: E731
+    calc = [
+        ("Fin créneau", f'IF(ISNUMBER({r("Fin prévue VTTK")}),{r("Fin prévue VTTK")},{r("Début prévu")}+Param_DureeCreneau/1440)'),
+        ("TC (min)", f'IF(AND(ISNUMBER({r("Début réel")}),ISNUMBER({r("Fin réelle")})),'
+                     f'ROUND(({r("Fin réelle")}-{r("Début réel")})*1440,0),"")'),
+        ("Mesure valide", f'IF({r("TC (min)")}="","",IF(AND({r("TC (min)")}>=Param_TCMin,{r("TC (min)")}<=Param_TCMax),1,0))'),
+        ("Démarrage (min)", f'IF(ISNUMBER({r("Début réel")}),ROUND(({r("Début réel")}-{r("Début prévu")})*1440,0),"")'),
+        ("Écart OK", f'IF({r("Démarrage (min)")}="","",IF(ABS({r("Démarrage (min)")})<=Param_EcartMax*60,1,0))'),
+        ("Dépassement (min)", f'IF(ISNUMBER({r("Fin réelle")}),ROUND(({r("Fin réelle")}-{r("Fin créneau")})*1440,0),"")'),
+        ("Fin vers sortie (min)", f'IF(AND(ISNUMBER({r("Fin réelle")}),ISNUMBER({r("Sortie marchandise")})),'
+                                  f'ROUND(({r("Sortie marchandise")}-{r("Fin réelle")})*1440,0),"")'),
+        ("Process (min)", f'IF(AND(ISNUMBER({r("Début réel")}),ISNUMBER({r("Sortie marchandise")})),'
+                          f'ROUND(({r("Sortie marchandise")}-{r("Début réel")})*1440,0),"")'),
+        ("Exclu", f'IF(COUNTIF(Exclusions_Input[ExclKey],{r("Transporteur")}&"|"&ROUND(MOD({r("Début prévu")},1)*86400,0))>0,1,0)'),
+        ("Statut créneau", f'IF({r("Exclu")}=1,"Exclu",IF(NOT(ISNUMBER({r("Fin réelle")})),"Non réalisé",'
+                           f'IF(OR({r("Écart OK")}=0,N({r("TC (min)")})>Param_TCMax),"À vérifier",IF({r("Dépassement (min)")}<=0,"Dans le créneau",'
+                           f'IF({r("Dépassement (min)")}<=Param_Tolerance,"Dépassement toléré","Hors créneau")))))'),
+        ("Cause", f'IF({r("Statut créneau")}<>"Hors créneau","",IF({r("Démarrage (min)")}="","Non déterminée",'
+                  f'IF({r("Démarrage (min)")}>=IF({r("TC (min)")}="",0,{r("TC (min)")}-Param_ObjTC),'
+                  f'"Démarrage tardif","Chargement long")))'),
+        ("Statut données", f'IF({r("Exclu")}=1,"Exclu",IF({r("Nb bons VTTK")}=0,"Sans bon VTTK",'
+                           f'IF({r("Nb livraisons")}=0,"Sans livraison LIKP",IF(NOT(ISNUMBER({r("Fin réelle")})),'
+                           f'"Chargement non saisi",IF({r("Écart OK")}=0,"Chargé un autre jour",'
+                           f'IF({r("Mesure valide")}=0,"Durée à vérifier",IF(AND({r("Fin vers sortie (min)")}<>"",'
+                           f'N({r("Fin vers sortie (min)")})<-5),"Sortie march. avant fin","OK")))))))'),
+        ("Rang hors", f'IF(AND({r("Visible")}=1,{r("Statut créneau")}="Hors créneau"),'
+                      f'{r("Dépassement (min)")}+ROW()/100000,"")'),
+        ("Visible", f'SUBTOTAL(103,{r("Clé")})'),
+    ]
+    k = table_styles(sb)
+    st = {"Date": k["date"], "Lundi": k["date"], "Heure créneau": k["int"], "Début prévu": k["dtm"],
+          "Fin prévue VTTK": k["dtm"], "Début réel": k["dtm"], "Fin réelle": k["dtm"], "Début transport": k["dtm"],
+          "Sortie marchandise": k["dtm"], "Nb livraisons": k["int"], "Nb bons VTTK": k["int"], "Nb colis": k["int"],
+          "Fin créneau": k["dtm"], "TC (min)": k["min"], "Mesure valide": k["flag"], "Démarrage (min)": k["smin"],
+          "Écart OK": k["flag"], "Dépassement (min)": k["smin"], "Fin vers sortie (min)": k["smin"],
+          "Process (min)": k["min"], "Exclu": k["flag"], "Rang hors": k["grey"], "Visible": k["flag"],
+          "Semaine": k["txt"], "Créneau": k["txt"]}
+    w = {"Clé": 24, "Date": 11, "Semaine": 10, "Lundi": 11, "Transporteur": 13, "Créneau": 9, "Heure créneau": 8,
+         "Début prévu": 15, "Fin prévue VTTK": 15, "Début réel": 15, "Fin réelle": 15, "Début transport": 15,
+         "Sortie marchandise": 15, "Cariste": 12, "Nb livraisons": 9, "Nb bons VTTK": 9, "Nb colis": 8,
+         "N° transports": 24, "Source": 12, "Fin créneau": 15, "TC (min)": 9, "Mesure valide": 8,
+         "Démarrage (min)": 11, "Écart OK": 7, "Dépassement (min)": 11, "Fin vers sortie (min)": 11,
+         "Process (min)": 9, "Exclu": 6, "Statut créneau": 18, "Cause": 16, "Statut données": 22, "Rang hors": 8,
+         "Visible": 7}
+    rows = cam[PQ.CAMIONS_COLS].astype(object).where(cam[PQ.CAMIONS_COLS].notna(), None).values.tolist()
+    return query_table_parts(tmp, sb, part="sheet2.xml", table_no=10, table_id=10, tname=CAM, qt_no=3, conn_id=3,
+                             qname="Camions_PQ", data=(PQ.CAMIONS_COLS, rows), calc=calc, styles=st, widths=w,
+                             tab="FF338CED", hstyle=k["head"])
+
+
+def creneau_sheet(tmp, sb, values):
+    T = "TblCreneaux"
+    r = lambda c: this(T, c)  # noqa: E731
+    by = f'{C("Heure créneau")},{r("Heure")},{BASE}'
+    calc = [
+        ("Créneau", f'TEXT({r("Heure")},"00")&"h"'),
+        ("Camions", f"COUNTIFS({by})"),
+        ("Dans le créneau", f'COUNTIFS({by},{C("Statut créneau")},"Dans le créneau")'),
+        ("Toléré", f'COUNTIFS({by},{C("Statut créneau")},"Dépassement toléré")'),
+        ("Hors créneau", f'COUNTIFS({by},{C("Statut créneau")},"Hors créneau")'),
+        ("% respect", f'IF({r("Dans le créneau")}+{r("Toléré")}+{r("Hors créneau")}=0,"",'
+                      f'({r("Dans le créneau")}+{r("Toléré")})/({r("Dans le créneau")}+{r("Toléré")}+{r("Hors créneau")}))'),
+        ("TC moyen (min)", f'IFERROR(AVERAGEIFS({C("TC (min)")},{by},{C("Mesure valide")},1),"")'),
+        ("Démarrage moyen (min)", f'IFERROR(AVERAGEIFS({C("Démarrage (min)")},{by},{C("Écart OK")},1),"")'),
+        ("Démarrage tardif", f'COUNTIFS({by},{C("Cause")},"Démarrage tardif")'),
+        ("Chargement long", f'COUNTIFS({by},{C("Cause")},"Chargement long")'),
+        ("Cause dominante", f'IF({r("Hors créneau")}=0,"—",IF({r("Démarrage tardif")}>={r("Chargement long")},'
+                            f'"Démarrage tardif","Chargement long"))'),
+        ("Ordre", f'IF({r("Camions")}>0,{r("Heure")},"")'),
+    ]
+    k = table_styles(sb)
+    st = {"Heure": k["int"], "Créneau": k["txt"], "Camions": k["int"], "Dans le créneau": k["int"], "Toléré": k["int"],
+          "Hors créneau": k["int"], "% respect": k["pct"], "TC moyen (min)": k["min"],
+          "Démarrage moyen (min)": k["smin"], "Démarrage tardif": k["int"], "Chargement long": k["int"],
+          "Ordre": k["int"]}
+    w = {"Cause dominante": 18, "Démarrage moyen (min)": 13}
+    return query_table_parts(tmp, sb, part="sheet3.xml", table_no=11, table_id=11, tname=T, qt_no=4, conn_id=4,
+                             qname="Liste_Creneaux", data=(["Heure"], values), calc=calc, styles=st, widths=w,
+                             tab="FF0AAC23", hstyle=k["head"])
+
+
+def semaine_sheet(tmp, sb, values):
+    T = "TblSemaines"
+    r = lambda c: this(T, c)  # noqa: E731
+    by = f'{C("Semaine")},{r("Semaine")},{BASE}'
+    calc = [
+        ("Camions", f'COUNTIFS({by},{C("Fin réelle")},">0")'),
+        ("Dans le créneau", f'COUNTIFS({by},{C("Statut créneau")},"Dans le créneau")'),
+        ("Toléré", f'COUNTIFS({by},{C("Statut créneau")},"Dépassement toléré")'),
+        ("Hors créneau", f'COUNTIFS({by},{C("Statut créneau")},"Hors créneau")'),
+        ("% respect", f'IF({r("Dans le créneau")}+{r("Toléré")}+{r("Hors créneau")}=0,"",'
+                      f'({r("Dans le créneau")}+{r("Toléré")})/({r("Dans le créneau")}+{r("Toléré")}+{r("Hors créneau")}))'),
+        ("TC moyen (min)", f'IFERROR(AVERAGEIFS({C("TC (min)")},{by},{C("Mesure valide")},1),"")'),
+        ("% < seuil", f'IFERROR(COUNTIFS({by},{C("Mesure valide")},1,{C("TC (min)")},"<"&Param_SeuilTC)'
+                      f'/COUNTIFS({by},{C("Mesure valide")},1),"")'),
+        ("Démarrage moyen (min)", f'IFERROR(AVERAGEIFS({C("Démarrage (min)")},{by},{C("Écart OK")},1),"")'),
+        ("Ordre", f'IF({r("Camions")}>0,{r("Lundi")},"")'),
+    ]
+    k = table_styles(sb)
+    st = {"Semaine": k["txt"], "Lundi": k["date"], "Camions": k["int"], "Dans le créneau": k["int"], "Toléré": k["int"],
+          "Hors créneau": k["int"], "% respect": k["pct"], "TC moyen (min)": k["min"], "% < seuil": k["pct"],
+          "Démarrage moyen (min)": k["smin"], "Ordre": k["date"]}
+    return query_table_parts(tmp, sb, part="sheet4.xml", table_no=12, table_id=12, tname=T, qt_no=5, conn_id=5,
+                             qname="Liste_Semaines", data=(["Semaine", "Lundi"], values), calc=calc, styles=st,
+                             widths={"Démarrage moyen (min)": 13}, tab="FF0AAC23", hstyle=k["head"])
+
+
+def people_sheet(tmp, sb, values, *, who, T, part, table_no, qt_no, conn_id, qname):
+    r = lambda c: this(T, c)  # noqa: E731
+    by = f'{C(who)},{r(who)},{BASE}'
+    calc = [
+        ("Camions", f'COUNTIFS({by},{C("Fin réelle")},">0")'),
+        ("TC moyen (min)", f'IFERROR(AVERAGEIFS({C("TC (min)")},{by},{C("Mesure valide")},1),"")'),
+        ("% < seuil", f'IFERROR(COUNTIFS({by},{C("Mesure valide")},1,{C("TC (min)")},"<"&Param_SeuilTC)'
+                      f'/COUNTIFS({by},{C("Mesure valide")},1),"")'),
+        ("Démarrage moyen (min)", f'IFERROR(AVERAGEIFS({C("Démarrage (min)")},{by},{C("Écart OK")},1),"")'),
+        ("Hors créneau", f'COUNTIFS({by},{C("Statut créneau")},"Hors créneau")'),
+        ("% respect", f'IFERROR(1-{r("Hors créneau")}/(COUNTIFS({by},{C("Statut créneau")},"Dans le créneau")'
+                      f'+COUNTIFS({by},{C("Statut créneau")},"Dépassement toléré")+{r("Hors créneau")}),"")'),
+        ("Mesures à vérifier", f'COUNTIFS({by},{C("Mesure valide")},0)'),
+        ("Rang", f'IF({r("Camions")}>0,{r("Camions")}+(10000-ROW())/100000,"")'),
+    ]
+    k = table_styles(sb)
+    st = {who: k["txt"], "Camions": k["int"], "TC moyen (min)": k["min"], "% < seuil": k["pct"],
+          "Démarrage moyen (min)": k["smin"], "Hors créneau": k["int"], "% respect": k["pct"],
+          "Mesures à vérifier": k["int"], "Rang": k["grey"]}
+    return query_table_parts(tmp, sb, part=part, table_no=table_no, table_id=table_no, tname=T, qt_no=qt_no,
+                             conn_id=conn_id, qname=qname, data=([who], values), calc=calc, styles=st,
+                             widths={who: 16, "Démarrage moyen (min)": 13, "Mesures à vérifier": 11},
+                             tab="FF6A4CE2", hstyle=k["head"])
+
+
+def params_sheet(tmp, sb):
+    sh = Sheet()
+    t = sb.xf(16, True, color="FF1F4E79")
+    s = sb.xf(10, italic=True, color="FF6B7280")
+    h = sb.xf(10, True, color="FFFFFFFF", fill="FF1F4E79", halign="left", indent=1)
+    lab = sb.xf(10, True, color=BLACK, indent=1, border={"bottom": ("thin", "FFE5E7EB")})
+    unit = sb.xf(10, color="FF6B7280", halign="center", border={"bottom": ("thin", "FFE5E7EB")})
+    expl = sb.xf(9, color="FF374151", wrap=True, border={"bottom": ("thin", "FFE5E7EB")})
+    sh.set("B2", "Paramètres du tableau de bord", t)
+    sh.set("B3", "Modifiez uniquement les cellules jaunes : tout le classeur se recalcule immédiatement "
+                 "(pas besoin d'actualiser les requêtes).", s)
+    for c, v in zip("BCDE", ["Paramètre", "Valeur", "Unité", "Utilisation"]):
+        sh.set(f"{c}5", v, h)
+    names = {}
+    for i, (n, label, val, u, e, fmt) in enumerate(PARAMS):
+        rr = 6 + i
+        sh.set(f"B{rr}", label, lab)
+        sh.set(f"C{rr}", val, sb.xf(11, True, color="FF1F2937", fill="FFFEF3C7", halign="center", fmt=fmt,
+                                    border={"bottom": ("thin", "FFE5E7EB"), "left": ("thin", "FFF59E0B"),
+                                            "right": ("thin", "FFF59E0B"), "top": ("thin", "FFF59E0B")}))
+        sh.set(f"D{rr}", u, unit)
+        sh.set(f"E{rr}", e, expl)
+        sh.heights[rr] = 30
+        names[n] = f"'Paramètres'!$C${rr}"
+    sh.heights[2] = 26
+    xml = V2.simple_sheet_xml(sh, "FFF59E0B", {1: 2, 2: 38, 3: 12, 4: 8, 5: 90}, freeze_row=False, gridlines=False)
+    (tmp / "xl" / "worksheets" / "sheet7.xml").write_text(xml, encoding="utf-8")
+    return names
+
+
+GUIDE = [
+    ("Shipping Loading — mode d'emploi", "t"),
+    ("1. Mettre à jour les données", "h"),
+    ("Déposez les exports SAP à jour (mêmes noms de fichiers) dans les dossiers LIKP et VTTK de Shipping_Loading, "
+     "puis ouvrez ce classeur : les requêtes s'actualisent automatiquement à l'ouverture. "
+     "Pour forcer une mise à jour : Données > Actualiser tout (Ctrl+Alt+F5).", ""),
+    ("Si Excel demande les « niveaux de confidentialité » : choisissez « Organisationnel » pour les deux fichiers "
+     "(ou cochez « Ignorer les niveaux de confidentialité »). C'est demandé une seule fois.", ""),
+    ("Chaîne de calcul : LIKP_DATA + VTTK_DATA (fichiers SAP) → requête Camions_PQ (un camion par ligne, date et "
+     "heure complètes) → onglet Camions → tableaux de stats → Dashboard. Aucune limite de lignes.", ""),
+    ("2. Le tableau de bord", "h"),
+    ("Les segments (Semaine, Date, Créneau, Transporteur, Cariste) filtrent tout le tableau de bord. "
+     "Cliquez sur l'entonnoir barré d'un segment pour effacer son filtre ; Ctrl+clic pour une sélection multiple.", ""),
+    ("Couleurs des indicateurs : vert = objectif atteint, orange = entre le seuil d'alerte et l'objectif, "
+     "rouge = sous le seuil. Objectifs et seuils : onglet Paramètres.", ""),
+    ("Impression : le Dashboard est mis en page sur 2 feuilles A4 (Fichier > Imprimer).", ""),
+    ("3. Créneaux de 2 h", "h"),
+    ("Un camion = itinéraire (transporteur) + date et heure de chargement prévues. Son créneau commence à l'heure "
+     "prévue et se termine à la fin planifiée du bon VTTK (à défaut : début + durée du créneau, 2 h).", ""),
+    ("Dans le créneau = fin de chargement réelle ≤ fin du créneau · Dépassement toléré = jusqu'à 20 min après · "
+     "Hors créneau = plus de 20 min après. Respect du créneau = (dans le créneau + tolérés) / camions réalisés.", ""),
+    ("Cause d'un hors créneau : on compare le retard au démarrage (début réel − heure prévue) et le surplus de "
+     "chargement (temps de chargement − objectif de 35 min). Le plus grand des deux donne la cause : "
+     "« Démarrage tardif » ou « Chargement long ».", ""),
+    ("4. Fiabilité des mesures", "h"),
+    ("Toutes les durées sont calculées avec la date ET l'heure (un chargement qui passe minuit est correct). "
+     "Les heures SAP à 00:00 (non saisies) sont ignorées. La correction des décalages de 6 h de SAP est conservée.", ""),
+    ("Mesure valide = temps de chargement entre 2 min et 3 h. Les autres (début = fin, oubli de clôture) sont "
+     "exclues des moyennes et comptées dans « Saisies à vérifier ». Un camion chargé un autre jour ou dont le "
+     "chargement dépasse 3 h a le statut « À vérifier » : il n'entre pas dans le respect du créneau.", ""),
+    ("Statut données (onglet Camions) : Sans bon VTTK · Sans livraison LIKP · Chargement non saisi · "
+     "Chargé un autre jour (début réel à plus de 12 h de l'heure prévue) · Durée à vérifier · "
+     "Sortie march. avant fin · OK. Filtrez cette colonne pour corriger les saisies dans SAP.", ""),
+    ("Cariste d'un camion = celui qui apparaît le plus souvent dans « Modifié par » des livraisons LIKP du camion.", ""),
+    ("5. Onglets", "h"),
+    ("Paramètres : durée du créneau, tolérance, plage de mesure valide, objectifs (cellules jaunes).", ""),
+    ("Camions : une ligne par camion (requête) + colonnes de calcul. CreneauStats, SemaineStats, CaristeStats, "
+     "TransporteurStats : indicateurs par axe, ils suivent les segments du Dashboard.", ""),
+    ("Exclusions : créneaux à ignorer (itinéraire + heure prévue) — ils sont retirés de tous les indicateurs.", ""),
+    ("LIKP_DATA / VTTK_DATA : données brutes chargées par Power Query — ne pas modifier à la main.", ""),
+    ("Requêtes (Données > Requêtes et connexions) : LIKP_DATA et VTTK_DATA lisent les fichiers ; Camions_PQ et "
+     "les listes en découlent. Pour changer de dossier, modifiez la source de LIKP_DATA / VTTK_DATA uniquement.", ""),
+]
+
+
+def guide_sheet(tmp, sb):
+    sh = Sheet()
+    st = {"t": sb.xf(16, True, color="FF1F4E79"), "h": sb.xf(12, True, color="FF1F4E79", valign="bottom"),
+          "": sb.xf(10, color=BLACK, wrap=True, valign="top")}
+    r = 2
+    for text, kind in GUIDE:
+        if kind == "h":
+            r += 1
+            sh.heights[r] = 24
+        elif kind == "":
+            sh.heights[r] = 30 if len(text) > 120 else 16
+            if len(text) > 240:
+                sh.heights[r] = 44
+        sh.set(f"B{r}", text, st[kind])
+        r += 1
+    xml = V2.simple_sheet_xml(sh, "FF6B7280", {1: 2, 2: 140}, freeze_row=False, gridlines=False)
+    (tmp / "xl" / "worksheets" / "sheet11.xml").write_text(xml, encoding="utf-8")
+
+
+# ================================================================ _Calc
+def calc_sheet(tmp, sb):
+    sh = Sheet()
+    b = sb.xf(10, True, color=BLACK)
+    n = {}
+    K = [  # name, label, formula
+        ("K_Plan", "Camions planifiés", f"COUNTIFS({BASE})"),
+        ("K_Real", "Camions réalisés", f'COUNTIFS({BASE},{C("Fin réelle")},">0")'),
+        ("K_Dans", "Dans le créneau", f'COUNTIFS({BASE},{C("Statut créneau")},"Dans le créneau")'),
+        ("K_Tol", "Dépassement toléré", f'COUNTIFS({BASE},{C("Statut créneau")},"Dépassement toléré")'),
+        ("K_Hors", "Hors créneau", f'COUNTIFS({BASE},{C("Statut créneau")},"Hors créneau")'),
+        ("K_AVerif", "À vérifier (autre jour)", f'COUNTIFS({BASE},{C("Statut créneau")},"À vérifier")'),
+        ("K_NonReal", "Non réalisés", f'COUNTIFS({BASE},{C("Statut créneau")},"Non réalisé")'),
+        ("K_Resp", "% respect", 'IF(K_Dans+K_Tol+K_Hors=0,"",(K_Dans+K_Tol)/(K_Dans+K_Tol+K_Hors))'),
+        ("K_PctHors", "% hors", 'IF(K_Dans+K_Tol+K_Hors=0,"",K_Hors/(K_Dans+K_Tol+K_Hors))'),
+        ("K_DT", "Hors : démarrage tardif", f'COUNTIFS({BASE},{C("Cause")},"Démarrage tardif")'),
+        ("K_CL", "Hors : chargement long", f'COUNTIFS({BASE},{C("Cause")},"Chargement long")'),
+        ("K_NTC", "Mesures valides", f'COUNTIFS({BASE},{C("Mesure valide")},1)'),
+        ("K_TC", "TC moyen (jours)", f'IFERROR(AVERAGEIFS({C("TC (min)")},{BASE},{C("Mesure valide")},1)/1440,"")'),
+        ("K_TCmin", "TC moyen (min)", 'IF(K_TC="","",K_TC*1440)'),
+        ("K_Pct45", "% < seuil", f'IFERROR(COUNTIFS({BASE},{C("Mesure valide")},1,{C("TC (min)")},"<"&Param_SeuilTC)/K_NTC,"")'),
+        ("K_Dem", "Démarrage moyen (min)", f'IFERROR(AVERAGEIFS({C("Démarrage (min)")},{BASE},{C("Écart OK")},1),"")'),
+        ("K_DemTard", "Démarrages en retard > tolérance",
+         f'COUNTIFS({BASE},{C("Écart OK")},1,{C("Démarrage (min)")},">"&Param_Tolerance)'),
+        ("K_FS", "Fin → sortie (jours)", f'IFERROR(AVERAGEIFS({C("Fin vers sortie (min)")},{BASE},'
+                                         f'{C("Fin vers sortie (min)")},">=0",{C("Fin vers sortie (min)")},"<=1440")/1440,"")'),
+        ("K_Proc", "Process total (jours)", f'IFERROR(AVERAGEIFS({C("Process (min)")},{BASE},{C("Mesure valide")},1,'
+                                            f'{C("Process (min)")},">=0",{C("Process (min)")},"<=1440")/1440,"")'),
+        ("K_Verif", "Saisies à vérifier", f'COUNTIFS({C("Visible")},1,{C("Statut données")},"<>OK",'
+                                          f'{C("Statut données")},"<>Exclu")'),
+        ("K_MesInv", "Durées hors plage", f'COUNTIFS({BASE},{C("Mesure valide")},0)'),
+        ("K_Excl", "Exclus", f'COUNTIFS({C("Visible")},1,{C("Exclu")},1)'),
+        ("K_Dmin", "Première date", f'_xlfn.MINIFS({C("Date")},{C("Visible")},1)'),
+        ("K_Dmax", "Dernière date", f'_xlfn.MAXIFS({C("Date")},{C("Visible")},1)'),
+        ("K_DataMax", "Dernière fin de chargement (toutes données)", f'MAX({C("Fin réelle")})'),
+        ("K_NCar", "Caristes actifs", 'COUNTIFS(TblCaristes[Camions],">0")'),
+        ("K_NTr", "Transporteurs actifs", 'COUNTIFS(TblTransporteurs[Camions],">0")'),
+        ("K_NL", "Lignes LIKP", "ROWS(LIKP_DATA[Livraison])"),
+        ("K_NV", "Lignes VTTK", "ROWS(VTTK_DATA[Nº du transport])"),
+        ("K_NCam", "Camions (toutes données)", f"ROWS({C('Clé')})"),
+        ("K_LastW", "Dernière semaine (lundi)", f'_xlfn.MAXIFS({C("Lundi")},{C("Visible")},1,{C("Fin réelle")},">0")'),
+        ("K_W", "Dernière semaine (libellé)", 'IFERROR(INDEX(TblSemaines[Semaine],MATCH(K_LastW,TblSemaines[Lundi],0)),"—")'),
+        ("K_WResp", "Respect dernière semaine", 'IFERROR(INDEX(TblSemaines[% respect],MATCH(K_LastW,TblSemaines[Lundi],0)),"")'),
+        ("K_W1Resp", "Respect semaine précédente", 'IFERROR(INDEX(TblSemaines[% respect],MATCH(K_LastW-7,TblSemaines[Lundi],0)),"")'),
+        ("K_WN", "Camions dernière semaine", 'IFERROR(INDEX(TblSemaines[Camions],MATCH(K_LastW,TblSemaines[Lundi],0)),0)'),
+    ]
+    for i, (nm, lab, f) in enumerate(K, 1):
+        sh.set(f"A{i}", lab)
+        sh.set(f"B{i}", "=" + f, b)
+        n[nm] = f"_Calc!$B${i}"
+
+    # --- créneaux (cols D:L), rows 2..NCR+1
+    hdr = ["Créneau", "Heure", "Camions", "Dans", "Toléré", "Hors", "% respect", "Démarrage tardif", "Chargement long",
+           "TC moyen (min)", "Démarrage moyen (min)", "Cause dominante"]
+    for j, h in enumerate(hdr):
+        sh.set(f"{col(4 + j)}1", h, b)
+    TC_ = "TblCreneaux"
+    for k in range(NCR):
+        rr = k + 2
+        h = f"$E{rr}"
+        sh.set(f"E{rr}", f'=IFERROR(SMALL({TC_}[Ordre],{k + 1}),"")')
+        sh.set(f"D{rr}", f'=IF({h}="","",TEXT({h},"00")&"h")')
+
+        def g(c):
+            return f'=IF({h}="","",INDEX({TC_}[{c}],MATCH({h},{TC_}[Heure],0)))'
+        for j, c in enumerate(["Camions", "Dans le créneau", "Toléré", "Hors créneau", "% respect", "Démarrage tardif",
+                               "Chargement long", "TC moyen (min)", "Démarrage moyen (min)", "Cause dominante"]):
+            sh.set(f"{col(6 + j)}{rr}", g(c))
+
+    # --- semaines (cols R:Z), rows 2..NW+1 (chronological, last NW weeks with data)
+    hdr = ["Semaine", "Lundi", "Camions", "% respect", "Objectif", "TC moyen (min)", "Objectif TC", "Hors", "% < seuil",
+           "Libellé"]
+    for j, h in enumerate(hdr):
+        sh.set(f"{col(18 + j)}1", h, b)
+    for k in range(NW):
+        rr = k + 2
+        pos = f"COUNT(TblSemaines[Ordre])-{NW - 1 - k}"
+        sh.set(f"S{rr}", f'=IF({pos}<1,"",SMALL(TblSemaines[Ordre],{pos}))')
+        m = f"MATCH($S{rr},TblSemaines[Lundi],0)"
+        sh.set(f"R{rr}", f'=IF($S{rr}="","",INDEX(TblSemaines[Semaine],{m}))')
+        sh.set(f"T{rr}", f'=IF($S{rr}="","",INDEX(TblSemaines[Camions],{m}))')
+        sh.set(f"U{rr}", f'=IF($S{rr}="",NA(),N(INDEX(TblSemaines[% respect],{m})))')
+        sh.set(f"V{rr}", f'=IF($S{rr}="",NA(),Param_ObjRespect)')
+        sh.set(f"W{rr}", f'=IF($S{rr}="",NA(),IF(INDEX(TblSemaines[TC moyen (min)],{m})="",NA(),'
+                         f'INDEX(TblSemaines[TC moyen (min)],{m})))')
+        sh.set(f"X{rr}", f'=IF($S{rr}="",NA(),Param_ObjTC)')
+        sh.set(f"Y{rr}", f'=IF($S{rr}="","",INDEX(TblSemaines[Hors créneau],{m}))')
+        sh.set(f"Z{rr}", f'=IF($S{rr}="","",INDEX(TblSemaines[% < seuil],{m}))')
+        sh.set(f"AA{rr}", f'=IF($S{rr}="","",RIGHT($R{rr},3)&" "&{dm(f"$S{rr}")})')
+
+    # --- distribution of loading times (AC:AE)
+    sh.set("AC1", "Tranche", b)
+    sh.set("AD1", "Camions", b)
+    bins = [("< 15 min", None, 15), ("15–30 min", 15, 30), ("30–45 min", 30, 45), ("45–60 min", 45, 60),
+            ("60–90 min", 60, 90), ("≥ 90 min", 90, None)]
+    for k, (lab, lo, hi) in enumerate(bins):
+        rr = k + 2
+        crit = f'{BASE},{C("Mesure valide")},1'
+        if lo is not None:
+            crit += f',{C("TC (min)")},">={lo}"'
+        if hi is not None:
+            crit += f',{C("TC (min)")},"<{hi}"'
+        sh.set(f"AC{rr}", lab)
+        sh.set(f"AD{rr}", f"=COUNTIFS({crit})")
+
+    # --- data quality (AG:AH)
+    sh.set("AG1", "Statut données", b)
+    sh.set("AH1", "Camions", b)
+    for k, lab in enumerate(["Sans bon VTTK", "Sans livraison LIKP", "Chargement non saisi", "Chargé un autre jour",
+                             "Durée à vérifier", "Sortie march. avant fin"]):
+        rr = k + 2
+        sh.set(f"AG{rr}", lab)
+        sh.set(f"AH{rr}", f'=COUNTIFS({C("Visible")},1,{C("Statut données")},AG{rr})')
+
+    # --- top caristes / transporteurs (AJ:AP / AR:AX)
+    def top(c0, T, who, cols_):
+        sh.set(f"{col(c0)}1", "Rang", b)
+        for j, c in enumerate([who] + cols_):
+            sh.set(f"{col(c0 + 1 + j)}1", c, b)
+        for k in range(NK):
+            rr = k + 2
+            key = f"${col(c0)}{rr}"
+            sh.set(f"{col(c0)}{rr}", f'=IFERROR(LARGE({T}[Rang],{k + 1}),"")')
+            for j, c in enumerate([who] + cols_):
+                sh.set(f"{col(c0 + 1 + j)}{rr}", f'=IF({key}="","",INDEX({T}[{c}],MATCH({key},{T}[Rang],0)))')
+    top(36, "TblCaristes", "Cariste", ["Camions", "TC moyen (min)", "% < seuil", "% respect", "Hors créneau"])
+    top(44, "TblTransporteurs", "Transporteur", ["Camions", "TC moyen (min)", "Démarrage moyen (min)", "% respect",
+                                                 "Hors créneau"])
+
+    # --- top hors créneau (BA:BL)
+    hcols = ["Date", "Créneau", "Transporteur", "Cariste", "Début prévu", "Fin créneau", "Début réel", "Fin réelle",
+             "Dépassement (min)", "Démarrage (min)", "TC (min)", "Cause"]
+    sh.set("BA1", "Rang", b)
+    for j, c in enumerate(hcols):
+        sh.set(f"{col(54 + j)}1", c, b)
+    for k in range(NH):
+        rr = k + 2
+        sh.set(f"BA{rr}", f'=IFERROR(LARGE({C("Rang hors")},{k + 1}),"")')
+        for j, c in enumerate(hcols):
+            sh.set(f"{col(54 + j)}{rr}", f'=IF($BA{rr}="","",INDEX({C(c)},MATCH($BA{rr},{C("Rang hors")},0)))')
+
+    xml = V2.simple_sheet_xml(sh, "FF6B7280", {1: 34, 2: 14}, freeze_row=False)
+    (tmp / "xl" / "worksheets" / "sheet12.xml").write_text(xml, encoding="utf-8")
+    return n
+
+
+# ================================================================ dashboard
+def dashboard(tmp, sb, dx):
+    sh = Sheet()
+    S = {
+        "bg": sb.xf(10, color=TXT, fill=BG),
+        "title": sb.xf(20, True, color="FFFFFFFF", fill=BG),
+        "right": sb.xf(10, color=TXT2, fill=BG, halign="right"),
+        "right_i": sb.xf(9, italic=True, color=TXT2, fill=BG, halign="right"),
+        "sub": sb.xf(10, color=TXT2, fill=BG),
+        "filter": sb.xf(10, True, color="FFBFDBFE", fill=CARD, indent=1, border={"left": ("thick", BLUE)}),
+        "filter2": sb.xf(10, True, color="FFBFDBFE", fill=CARD),
+        "section": sb.xf(10, True, color=TXT2, fill=BG, valign="bottom", border={"bottom": ("thin", LINE)}),
+        "note": sb.xf(8, italic=True, color=TXT2, fill=BG, valign="top", wrap=True),
+    }
+
+    def card_styles(accent):
+        a = {"left": ("thick", accent)}
+        return {
+            "lab0": sb.xf(8, True, color=TXT2, fill=CARD, indent=1, valign="bottom", border=a),
+            "lab": sb.xf(8, True, color=TXT2, fill=CARD, valign="bottom"),
+            "val0": lambda fmt, size: sb.xf(size, True, color="FFFFFFFF", fill=CARD, indent=1, fmt=fmt, border=a,
+                                            halign="left"),
+            "val": lambda fmt, size: sb.xf(size, True, color="FFFFFFFF", fill=CARD, fmt=fmt, halign="left"),
+            "sub0": sb.xf(8, color=TXT2, fill=CARD, indent=1, valign="top", border=a, wrap=True),
+            "sub": sb.xf(8, color=TXT2, fill=CARD, valign="top", wrap=True),
+        }
+
+    def th(align="center"):
+        return sb.xf(9, True, color="FFE5E7EB", fill=LINE, halign=align, indent=1 if align == "left" else 0)
+
+    def td(fmt="General", align="center", zebra=False, bold=False, color=TXT, size=10):
+        return sb.xf(size, bold, color=color, fill=CARD2 if zebra else CARD, halign=align, fmt=fmt,
+                     indent=1 if align == "left" else 0)
+
+    last_row = 118
+    for r in range(1, last_row + 1):
+        for c in range(1, 27):
+            sh.set(f"{col(c)}{r}", None, S["bg"])
+    H = {1: 10, 2: 36, 3: 20, 4: 24, 5: 8, 13: 12, 14: 22, 15: 20, 16: 40, 17: 28, 18: 8, 19: 20, 20: 34, 21: 28,
+         22: 12}
+    for r in range(6, 13):
+        H[r] = 22
+    for r in range(23, last_row + 1):
+        H.setdefault(r, 18)
+    sh.heights.update(H)
+    CF = []   # (sqref, [(formula, color)])
+
+    # header
+    sh.block("B2:P2", "Shipping Loading — Tableau de bord des chargements", S["title"])
+    sh.block("Q2:Y2", f'=IF(ISNUMBER(K_DataMax),"Données jusqu\'au "&{date_txt("K_DataMax")}&" "&TEXT(K_DataMax,"hh:mm"),"")',
+             S["right"])
+    sh.block("B3:P3", '=K_NL&" livraisons LIKP  ·  "&K_NV&" bons VTTK  ·  "&K_NCam&" camions"', S["sub"])
+    sh.block("Q3:Y3", "Actualisation automatique à l'ouverture  ·  Données > Actualiser tout", S["right_i"])
+    sh.block("B4:Y4", '="Sélection   ·   "&IF(ISNUMBER(K_Dmin),IF(K_Dmin=K_Dmax,' + date_txt("K_Dmin") + ',' + dm("K_Dmin")
+             + '&" → "&' + date_txt("K_Dmax") + '),"aucune donnée")&"   ·   "&K_Plan&" camions planifiés   ·   "'
+             '&K_NTr&" transporteurs   ·   "&K_NCar&" caristes"&IF(K_Excl>0,"   ·   "&K_Excl&" exclus","")',
+             S["filter2"], first_style=S["filter"])
+
+    cards_cols = [("B", "E"), ("G", "J"), ("L", "O"), ("Q", "T"), ("V", "Y")]
+
+    def card(i, rows, label, value, fmt, sub, accent=BLUE, size=22, cf=None):
+        c1, c2 = cards_cols[i]
+        cs = card_styles(accent)
+        rl, rv, rs = rows
+        sh.block(f"{c1}{rl}:{c2}{rl}", label, cs["lab"], first_style=cs["lab0"])
+        sh.block(f"{c1}{rv}:{c2}{rv}", value, cs["val"](fmt, size), first_style=cs["val0"](fmt, size))
+        sh.block(f"{c1}{rs}:{c2}{rs}", sub, cs["sub"], first_style=cs["sub0"])
+        if cf:
+            CF.append((f"{c1}{rv}", [(f.replace("X", f"{c1}{rv}"), c) for f, c in cf]))
+
+    resp_cf = [("AND(ISNUMBER(X),X>=Param_ObjRespect)", GOOD), ("AND(ISNUMBER(X),X>=Param_SeuilRespect)", WARN),
+               ("ISNUMBER(X)", CRIT)]
+    tc_cf = [("AND(ISNUMBER(X),X*1440<=Param_ObjTC)", GOOD), ("AND(ISNUMBER(X),X*1440<=Param_ObjTC*1.25)", WARN),
+             ("ISNUMBER(X)", CRIT)]
+    p45_cf = [("AND(ISNUMBER(X),X>=Param_ObjPct45)", GOOD), ("AND(ISNUMBER(X),X>=Param_ObjPct45-0.15)", WARN),
+              ("ISNUMBER(X)", CRIT)]
+
+    sh.block("B14:Y14", "INDICATEURS CLÉS  —  selon les segments sélectionnés", S["section"])
+    A = (15, 16, 17)
+    card(0, A, "CAMIONS RÉALISÉS", "=K_Real", INT,
+         '="sur "&K_Plan&" planifiés · "&K_NonReal&" non réalisés"&IF(K_AVerif>0," · "&K_AVerif&" à vérifier (hors calcul)","")')
+    card(1, A, "RESPECT DU CRÉNEAU", "=K_Resp", PCT,
+         '="objectif "&TEXT(Param_ObjRespect*100,"0")&" % · "&K_Dans&" dans le créneau + "&K_Tol&" tolérés"',
+         accent=GOOD, cf=resp_cf)
+    card(2, A, "HORS CRÉNEAU", "=K_Hors", INT,
+         '=IF(K_PctHors="","",TEXT(K_PctHors*100,"0")&" % des réalisés · démarrage tardif : "&K_DT&" · chargement long : "&K_CL)',
+         accent=CRIT)
+    card(3, A, "TEMPS MOYEN DE CHARGEMENT", "=K_TC", DUR,
+         '="objectif "&Param_ObjTC&" min · "&K_NTC&" mesures valides"', cf=tc_cf)
+    card(4, A, "DÉMARRAGE VS HEURE PRÉVUE", "=K_Dem", SMIN,
+         '="moyenne · "&K_DemTard&" démarrages avec plus de "&Param_Tolerance&" min de retard"')
+    B = (19, 20, 21)
+    card(0, B, "DERNIÈRE SEMAINE", "=K_WResp", PCT,
+         '=K_W&" · "&K_WN&" camions · S-1 : "&IF(K_W1Resp="","—",TEXT(K_W1Resp*100,"0")&" % ("&'
+         'IF(K_WResp="","",TEXT((K_WResp-K_W1Resp)*100,"+0;-0;0"))&" pts)")', accent=GOOD, size=18, cf=resp_cf)
+    card(1, B, "CHARGEMENTS RAPIDES", "=K_Pct45", PCT,
+         '="part des chargements < "&Param_SeuilTC&" min · objectif "&TEXT(Param_ObjPct45*100,"0")&" %"', size=18, cf=p45_cf)
+    card(2, B, "FIN CHARGEMENT → SORTIE", "=K_FS", DUR, "moyenne : fin de chargement → sortie marchandise", size=18)
+    card(3, B, "PROCESS TOTAL", "=K_Proc", DUR, "début chargement → sortie march.", size=18)
+    card(4, B, "SAISIES À VÉRIFIER", "=K_Verif", INT,
+         '="dont "&K_MesInv&" durées hors "&Param_TCMin&" min – "&Param_TCMax&" min · détail : onglet Camions"', accent=WARN, size=18)
+
+    # --- créneaux table (B:L) + chart (N:Y)
+    sh.block("B23:L23", "RESPECT DES CRÉNEAUX PAR HORAIRE", S["section"])
+    sh.block("N23:Y23", "CAMIONS RÉALISÉS PAR CRÉNEAU", S["section"])
+    for rng, t, al in [("B24:C24", "Créneau", "left"), ("D24:E24", "Camions", "center"), ("F24:G24", "% respect", "center"),
+                       ("H24", "Hors", "center"), ("I24:J24", "TC moyen", "center"), ("K24:L24", "Démarrage", "center")]:
+        sh.block(rng, t, th(al))
+    for k in range(NCR):
+        r, s = 25 + k, k + 2
+        z = k % 2 == 1
+        e = f'_Calc!$D{s}=""'
+        sh.block(f"B{r}:C{r}", f"=_Calc!D{s}", td(align="left", zebra=z, bold=True))
+        sh.block(f"D{r}:E{r}", f'=IF({e},"",_Calc!F{s})', td(INT, zebra=z))
+        sh.block(f"F{r}:G{r}", f'=IF({e},"",_Calc!J{s})', td(PCT, zebra=z, bold=True))
+        sh.block(f"H{r}", f'=IF({e},"",_Calc!I{s})', td(INT, zebra=z, color="FFFCA5A5"))
+        sh.block(f"I{r}:J{r}", f'=IF(OR({e},_Calc!M{s}=""),"",_Calc!M{s}/1440)', td(DUR, zebra=z))
+        sh.block(f"K{r}:L{r}", f'=IF(OR({e},_Calc!N{s}=""),"",_Calc!N{s})', td(SMIN, zebra=z))
+    CF.append((f"F25:F{24 + NCR}", [(f.replace("X", "F25"), c) for f, c in resp_cf]))
+    sh.block("B39:Y39", '="Créneau = heure de chargement prévue → fin planifiée VTTK (à défaut + "&Param_DureeCreneau&'
+                        '" min).  Respect = fin réelle ≤ fin du créneau + "&Param_Tolerance&" min.  Démarrage = début réel '
+                        '− heure prévue (moyenne).  Couleurs : vert ≥ "&TEXT(Param_ObjRespect*100,"0")&" %, orange ≥ "&'
+                        'TEXT(Param_SeuilRespect*100,"0")&" %, rouge en dessous."', S["note"])
+
+    # --- weekly trend (B:L) + chart (N:Y)
+    sh.block("B41:L41", f"TENDANCE PAR SEMAINE  —  {NW} dernières semaines", S["section"])
+    sh.block("N41:Y41", "RESPECT DU CRÉNEAU PAR SEMAINE", S["section"])
+    for rng, t, al in [("B42:C42", "Semaine", "left"), ("D42:E42", "Camions", "center"), ("F42:G42", "% respect", "center"),
+                       ("H42", "Hors", "center"), ("I42:J42", "TC moyen", "center"), ("K42:L42", "Rapides", "center")]:
+        sh.block(rng, t, th(al))
+    for k in range(NW):
+        r, s = 43 + k, k + 2
+        z = k % 2 == 1
+        e = f'_Calc!$S{s}=""'
+        sh.block(f"B{r}:C{r}", f'=IF({e},"",_Calc!AA{s})', td(align="left", zebra=z, bold=True))
+        sh.block(f"D{r}:E{r}", f'=IF({e},"",_Calc!T{s})', td(INT, zebra=z))
+        sh.block(f"F{r}:G{r}", f'=IF({e},"",IF(ISNUMBER(_Calc!U{s}),_Calc!U{s},""))', td(PCT, zebra=z, bold=True))
+        sh.block(f"H{r}", f'=IF({e},"",_Calc!Y{s})', td(INT, zebra=z, color="FFFCA5A5"))
+        sh.block(f"I{r}:J{r}", f'=IF({e},"",IF(ISNUMBER(_Calc!W{s}),_Calc!W{s}/1440,""))', td(DUR, zebra=z))
+        sh.block(f"K{r}:L{r}", f'=IF({e},"",_Calc!Z{s})', td(PCT, zebra=z))
+    CF.append((f"F43:F{42 + NW}", [(f.replace("X", "F43"), c) for f, c in resp_cf]))
+    CF.append((f"I43:I{42 + NW}", [(f.replace("X", "I43"), c) for f, c in tc_cf]))
+    CF.append((f"K43:K{42 + NW}", [(f.replace("X", "K43"), c) for f, c in p45_cf]))
+
+    # --- causes by slot chart (B:L) + weekly TC chart (N:Y): rows 56-71
+    sh.block("B56:L56", "FOCUS CRÉNEAUX  —  cause des hors créneau", S["section"])
+    sh.block("N56:Y56", "TEMPS MOYEN DE CHARGEMENT PAR SEMAINE", S["section"])
+    sh.block("B72:Y72", '="Cause : on compare le retard au démarrage et le surplus de chargement (TC − objectif "&Param_ObjTC&'
+                        '" min) ; le plus grand des deux est retenu.  Statut « À vérifier » (exclu du respect) : début réel à plus de "&Param_EcartMax&" h de '
+                        'l\'heure prévue ou chargement de plus de "&Param_TCMax&" min."', S["note"])
+
+    # --- top caristes (B:L) / transporteurs (N:Y): rows 74-86
+    sh.block("B74:L74", f"CARISTES  —  top {NK} par nombre de camions", S["section"])
+    sh.block("N74:Y74", f"TRANSPORTEURS  —  top {NK} par nombre de camions", S["section"])
+    for rng, t, al in [("B75:D75", "Cariste", "left"), ("E75:F75", "Camions", "center"), ("G75:H75", "TC moyen", "center"),
+                       ("I75:J75", "Rapides", "center"), ("K75:L75", "% respect", "center"),
+                       ("N75:P75", "Transporteur", "left"), ("Q75:R75", "Camions", "center"),
+                       ("S75:T75", "TC moyen", "center"), ("U75:V75", "Démarrage", "center"),
+                       ("W75:X75", "% respect", "center"), ("Y75", "Hors", "center")]:
+        sh.block(rng, t, th(al))
+    for k in range(NK):
+        r, s = 76 + k, k + 2
+        z = k % 2 == 1
+        sh.block(f"B{r}:D{r}", f"=_Calc!AK{s}", td(align="left", zebra=z, bold=True))
+        sh.block(f"E{r}:F{r}", f"=_Calc!AL{s}", td(INT, zebra=z))
+        sh.block(f"G{r}:H{r}", f'=IF(N(_Calc!AM{s})=0,"",_Calc!AM{s}/1440)', td(DUR, zebra=z))
+        sh.block(f"I{r}:J{r}", f"=_Calc!AN{s}", td(PCT, zebra=z))
+        sh.block(f"K{r}:L{r}", f"=_Calc!AO{s}", td(PCT, zebra=z, bold=True))
+        sh.block(f"N{r}:P{r}", f"=_Calc!AS{s}", td(align="left", zebra=z, bold=True))
+        sh.block(f"Q{r}:R{r}", f"=_Calc!AT{s}", td(INT, zebra=z))
+        sh.block(f"S{r}:T{r}", f'=IF(N(_Calc!AU{s})=0,"",_Calc!AU{s}/1440)', td(DUR, zebra=z))
+        sh.block(f"U{r}:V{r}", f"=_Calc!AV{s}", td(SMIN, zebra=z))
+        sh.block(f"W{r}:X{r}", f"=_Calc!AW{s}", td(PCT, zebra=z, bold=True))
+        sh.block(f"Y{r}", f"=_Calc!AX{s}", td(INT, zebra=z, color="FFFCA5A5"))
+    for rng, x in [(f"K76:K{75 + NK}", "K76"), (f"W76:W{75 + NK}", "W76")]:
+        CF.append((rng, [(f.replace("X", x), c) for f, c in resp_cf]))
+    for rng, x in [(f"G76:G{75 + NK}", "G76"), (f"S76:S{75 + NK}", "S76")]:
+        CF.append((rng, [(f.replace("X", x), c) for f, c in tc_cf]))
+    CF.append((f"I76:I{75 + NK}", [(f.replace("X", "I76"), c) for f, c in p45_cf]))
+
+    # --- top hors créneau: rows 88-104
+    sh.block("B88:Y88", f"CAMIONS HORS CRÉNEAU  —  les {NH} plus gros dépassements de la sélection", S["section"])
+    hdrs = [("B89:C89", "Date", "left"), ("D89", "Créneau", "center"), ("E89:F89", "Transporteur", "left"),
+            ("G89:H89", "Cariste", "left"), ("I89:J89", "Fin créneau", "center"), ("K89:L89", "Début réel", "center"),
+            ("M89:N89", "Fin réelle", "center"), ("O89:P89", "Dépassement", "center"), ("Q89:R89", "Démarrage", "center"),
+            ("S89:T89", "Chargement", "center"), ("U89:Y89", "Cause", "left")]
+    for rng, t, al in hdrs:
+        sh.block(rng, t, th(al))
+    for k in range(NH):
+        r, s = 90 + k, k + 2
+        z = k % 2 == 1
+        e = f'_Calc!$BA{s}=""'
+        sh.block(f"B{r}:C{r}", f'=IF({e},"",_Calc!BB{s})', td(DATE, align="left", zebra=z))
+        sh.block(f"D{r}", f'=IF({e},"",_Calc!BC{s})', td(zebra=z, bold=True))
+        sh.block(f"E{r}:F{r}", f'=IF({e},"",_Calc!BD{s})', td(align="left", zebra=z, bold=True))
+        sh.block(f"G{r}:H{r}", f'=IF({e},"",_Calc!BE{s})', td(align="left", zebra=z))
+        sh.block(f"I{r}:J{r}", f'=IF({e},"",_Calc!BG{s})', td("hh:mm", zebra=z, color=TXT2))
+        sh.block(f"K{r}:L{r}", f'=IF({e},"",_Calc!BH{s})', td("hh:mm", zebra=z))
+        sh.block(f"M{r}:N{r}", f'=IF({e},"",_Calc!BI{s})', td("hh:mm", zebra=z))
+        sh.block(f"O{r}:P{r}", f'=IF({e},"",_Calc!BJ{s}/1440)', td(DUR, zebra=z, bold=True, color="FFFCA5A5"))
+        sh.block(f"Q{r}:R{r}", f'=IF({e},"",_Calc!BK{s})', td(SMIN, zebra=z))
+        sh.block(f"S{r}:T{r}", f'=IF(OR({e},_Calc!BL{s}=""),"",_Calc!BL{s}/1440)', td(DUR, zebra=z))
+        sh.block(f"U{r}:Y{r}", f'=IF({e},"",_Calc!BM{s})', td(align="left", zebra=z))
+    CF.append((f"U90:U{89 + NH}", [('U90="Démarrage tardif"', "FFF4A26B"), ('U90="Chargement long"', "FF93C5FD")]))
+
+    # --- distribution (B:L) + data quality (N:Y): rows 106-117
+    sh.block("B106:L106", "TEMPS DE CHARGEMENT  —  répartition des mesures valides", S["section"])
+    sh.block("N106:Y106", "QUALITÉ DES DONNÉES  —  saisies à vérifier", S["section"])
+    for rng, t, al in [("N107:T107", "Statut données", "left"), ("U107:V107", "Camions", "center"),
+                       ("W107:Y107", "Part", "center")]:
+        sh.block(rng, t, th(al))
+    expl = {"Sans bon VTTK": "", "Sans livraison LIKP": "", "Chargement non saisi": "",
+            "Chargé un autre jour": "", "Durée à vérifier": "", "Sortie march. avant fin": ""}
+    for k, lab in enumerate(expl):
+        r, s = 108 + k, k + 2
+        z = k % 2 == 1
+        sh.block(f"N{r}:T{r}", f"=_Calc!AG{s}", td(align="left", zebra=z, bold=True))
+        sh.block(f"U{r}:V{r}", f"=_Calc!AH{s}", td(INT, zebra=z, color="FFFDE68A"))
+        sh.block(f"W{r}:Y{r}", f'=IF(K_Plan+K_Excl=0,"",_Calc!AH{s}/(K_Plan))', td(PCT, zebra=z, color=TXT2))
+    tot_l = sb.xf(10, True, color="FFFFFFFF", fill=LINE, halign="left", indent=1)
+    tot = sb.xf(10, True, color="FFFFFFFF", fill=LINE, halign="center", fmt=INT)
+    sh.block("N114:T114", "Total à vérifier", tot_l)
+    sh.block("U114:V114", "=K_Verif", tot)
+    sh.block("W114:Y114", '=IF(K_Plan=0,"",K_Verif/K_Plan)', sb.xf(10, True, color="FFFFFFFF", fill=LINE,
+                                                                     halign="center", fmt=PCT))
+    sh.block("N115:Y116", "Mesure valide = temps de chargement entre 2 min et 3 h (Paramètres). « Chargé un autre jour » = "
+                          "début réel à plus de 12 h de l'heure prévue. Filtrez la colonne « Statut données » de l'onglet "
+                          "Camions pour retrouver les camions concernés.", S["note"])
+    sh.block("B118:Y118", "Camion = itinéraire + date et heure de chargement prévues  ·  Durées calculées en date + heure "
+                          "(passage de minuit géré)  ·  Heures SAP à 00:00 ignorées  ·  Cariste = « Modifié par » le plus "
+                          "fréquent des livraisons du camion.", S["note"])
+
+    # --- XML
+    widths = {1: 2.5}
+    for c in range(2, 26):
+        widths[c] = 7.2
+    widths[26] = 2.5
+    cols = "".join(f'<col min="{c}" max="{c}" width="{w}" style="{S["bg"]}" customWidth="1"/>' for c, w in widths.items())
+    cols += f'<col min="27" max="80" width="9" style="{S["bg"]}"/>'
+    sv = ('<sheetView showGridLines="0" showRowColHeaders="0" tabSelected="1" zoomScale="90" zoomScaleNormal="90" '
+          'workbookViewId="0"><selection activeCell="A1" sqref="A1"/></sheetView>')
+    cf_xml = ""
+    prio = 1
+    for sqref, rules in CF:
+        cf_xml += f'<conditionalFormatting sqref="{sqref}">'
+        for f, c in rules:
+            cf_xml += (f'<cfRule type="expression" dxfId="{dx[c]}" priority="{prio}" stopIfTrue="1">'
+                       f'<formula>{escape(f)}</formula></cfRule>')
+            prio += 1
+        cf_xml += "</conditionalFormatting>"
+    tail = ('<pageMargins left="0.25" right="0.25" top="0.3" bottom="0.3" header="0.2" footer="0.2"/>'
+            '<pageSetup paperSize="9" orientation="portrait" fitToHeight="0"/>'
+            '<rowBreaks count="1" manualBreakCount="1"><brk id="55" max="16383" man="1"/></rowBreaks>'
+            '<drawing r:id="rId1"/><extLst><ext uri="{3A4CF648-6AED-40f4-86FF-DC5316D8AED3}" '
+            'xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"><x14:slicerList '
+            'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:slicer r:id="rId2"/>'
+            '</x14:slicerList></ext></extLst>')
+    xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+           f'<worksheet {WS_NS}><sheetPr><tabColor rgb="FF338CED"/><pageSetUpPr fitToPage="1"/></sheetPr>'
+           f'<dimension ref="A1:Z{last_row}"/><sheetViews>{sv}</sheetViews>'
+           f'<sheetFormatPr baseColWidth="10" defaultRowHeight="15"/><cols>{cols}</cols>'
+           f'<sheetData>{sh.rows_xml()}</sheetData>{sh.merges_xml()}{cf_xml}'
+           '<printOptions horizontalCentered="1"/>' + tail + "</worksheet>")
+    (tmp / "xl" / "worksheets" / "sheet1.xml").write_text(xml, encoding="utf-8")
+    (tmp / "xl" / "worksheets" / "_rels" / "sheet1.xml.rels").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/'
+        'package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2007/relationships/'
+        'slicer" Target="../slicers/slicer1.xml"/><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+        'officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>', encoding="utf-8")
+    return last_row
+
+
+# ================================================================ charts
+def line_multi(title, cat, series, val_fmt, val_max=None):
+    """series: (name, ref, color, dashed)"""
+    sers = ""
+    for i, (n, v, c, dash) in enumerate(series):
+        s = V2._ser(i, n, cat, v, c, "line")
+        if dash:
+            s = s.replace('<a:round/></a:ln>', '<a:prstDash val="dash"/><a:round/></a:ln>')
+            s = re.sub(r"<c:marker>.*?</c:marker>", '<c:marker><c:symbol val="none"/></c:marker>', s, flags=re.S)
+            s = s.replace('w="25400"', 'w="15875"')
+        sers += s
+    plot = (f'<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>{sers}'
+            '<c:marker val="1"/><c:axId val="2001"/><c:axId val="2002"/></c:lineChart>'
+            + V2._axes(2001, 2002, val_fmt, val_max=val_max))
+    return V2._space(plot, True, title)
+
+
+SLICERS = [  # name, column (table column id), caption, columns, anchor ((c1,r1),(c2,r2))
+    ("Semaine", "Semaine", "Semaine", 2, ((1, 5), (5, 12))),
+    ("Date", "Date", "Date", 2, ((5, 5), (9, 12))),
+    ("Créneau", "Créneau", "Créneau", 3, ((9, 5), (14, 12))),
+    ("Transporteur", "Transporteur", "Transporteur / itinéraire", 3, ((14, 5), (20, 12))),
+    ("Cariste", "Cariste", "Cariste", 2, ((20, 5), (25, 12))),
+]
+
+
+def charts_drawing_slicers(tmp):
+    n2, w2 = NCR + 1, NW + 1
+    charts = [
+        (V2.bar_chart("Camions réalisés par créneau (heure de début)", f"_Calc!$D$2:$D${n2}",
+                      [("Dans le créneau", f"_Calc!$G$2:$G${n2}", GOOD[2:]),
+                       ("Dépassement toléré", f"_Calc!$H$2:$H${n2}", WARN[2:]),
+                       ("Hors créneau", f"_Calc!$I$2:$I${n2}", CRIT[2:])], "0", stacked=True),
+         (13, 23), (25, 38)),
+        (line_multi("% respect du créneau par semaine", f"_Calc!$AA$2:$AA${w2}",
+                    [("% respect", f"_Calc!$U$2:$U${w2}", GOOD[2:], False),
+                     ("Objectif", f"_Calc!$V$2:$V${w2}", GREY[2:], True)], "0%", val_max=1),
+         (13, 41), (25, 55)),
+        (V2.bar_chart("Hors créneau par créneau : cause", f"_Calc!$D$2:$D${n2}",
+                      [("Démarrage tardif", f"_Calc!$K$2:$K${n2}", ORANGE[2:]),
+                       ("Chargement long", f"_Calc!$L$2:$L${n2}", BLUE[2:])], "0", stacked=True),
+         (1, 56), (12, 71)),
+        (line_multi("Temps moyen de chargement par semaine (min)", f"_Calc!$AA$2:$AA${w2}",
+                    [("TC moyen", f"_Calc!$W$2:$W${w2}", BLUE[2:], False),
+                     ("Objectif", f"_Calc!$X$2:$X${w2}", GREY[2:], True)], '0" min"'),
+         (13, 56), (25, 71)),
+        (V2.bar_chart("Camions par tranche de temps de chargement", "_Calc!$AC$2:$AC$7",
+                      [("Camions", "_Calc!$AD$2:$AD$7", BLUE[2:])], "0", labels=True),
+         (1, 106), (12, 117)),
+    ]
+    cdir = tmp / "xl" / "charts"
+    cdir.mkdir(parents=True, exist_ok=True)
+    (tmp / "xl" / "drawings" / "_rels").mkdir(parents=True, exist_ok=True)
+    rels = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships '
+            'xmlns="http://schemas.openxmlformats.org/package/2006/relationships">']
+    anchors = []
+
+    def anchor(c1, r1, c2, r2, inner, off=0):
+        return (f'<xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>{c1}</xdr:col><xdr:colOff>{off}</xdr:colOff>'
+                f'<xdr:row>{r1}</xdr:row><xdr:rowOff>38100</xdr:rowOff></xdr:from><xdr:to><xdr:col>{c2}</xdr:col>'
+                f'<xdr:colOff>0</xdr:colOff><xdr:row>{r2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>{inner}'
+                '<xdr:clientData/></xdr:twoCellAnchor>')
+    for i, (name, _c, _cap, _n, ((c1, r1), (c2, r2))) in enumerate(SLICERS):
+        inner = ('<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+                 '<mc:Choice xmlns:sle15="http://schemas.microsoft.com/office/drawing/2012/slicer" Requires="sle15">'
+                 f'<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{2 + i}" name="{escape(name)}"/>'
+                 '<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+                 '</xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer">'
+                 '<sle:slicer xmlns:sle="http://schemas.microsoft.com/office/drawing/2010/slicer" '
+                 f'name="{escape(name)}"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice>'
+                 '<mc:Fallback><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="0" name=""/><xdr:cNvSpPr>'
+                 '<a:spLocks noTextEdit="1"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/>'
+                 '<a:ext cx="1800000" cy="1400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+                 '</xdr:spPr><xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="fr-FR" sz="1100"/>'
+                 '<a:t>Segment (Excel 2013 ou plus récent)</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback>'
+                 '</mc:AlternateContent>')
+        anchors.append(anchor(c1, r1, c2, r2, inner, 45720 if c1 > 1 else 0).replace('<xdr:rowOff>38100', '<xdr:rowOff>0'))
+    ct_add = []
+    for i, (xml, (c1, r1), (c2, r2)) in enumerate(charts, 1):
+        (cdir / f"chart{i}.xml").write_text(xml, encoding="utf-8")
+        ct_add.append(f'<Override PartName="/xl/charts/chart{i}.xml" ContentType="application/'
+                      'vnd.openxmlformats-officedocument.drawingml.chart+xml"/>')
+        rels.append(f'<Relationship Id="rIdC{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                    f'relationships/chart" Target="../charts/chart{i}.xml"/>')
+        inner = (f'<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{100 + i}" name="Graphique {i}"/>'
+                 '<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+                 '</xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+                 '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+                 f'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rIdC{i}"/>'
+                 '</a:graphicData></a:graphic></xdr:graphicFrame>')
+        anchors.append(anchor(c1, r1, c2, r2, inner))
+    rels.append("</Relationships>")
+    (tmp / "xl" / "drawings" / "_rels" / "drawing1.xml.rels").write_text("".join(rels), encoding="utf-8")
+    (tmp / "xl" / "drawings" / "drawing1.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/'
+        'drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        + "".join(anchors) + "</xdr:wsDr>", encoding="utf-8")
+
+    # slicers + caches
+    (tmp / "xl" / "slicers").mkdir(parents=True, exist_ok=True)
+    (tmp / "xl" / "slicerCaches").mkdir(parents=True, exist_ok=True)
+    sl = []
+    colid = {n: i for i, n in enumerate(PQ.CAMIONS_COLS, 1)}
+    for i, (name, column, cap, ncols, _a) in enumerate(SLICERS, 1):
+        cache = "Segment_" + re.sub(r"\W", "_", name.replace("é", "e"))
+        sl.append(f'<slicer name="{escape(name)}" cache="{cache}" caption="{escape(cap)}" columnCount="{ncols}" '
+                  'style="SlicerStyleDark1" rowHeight="225425"/>')
+        (tmp / "xl" / "slicerCaches" / f"slicerCache{i}.xml").write_text(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<slicerCacheDefinition xmlns="http://schemas.'
+            'microsoft.com/office/spreadsheetml/2009/9/main" xmlns:mc="http://schemas.openxmlformats.org/markup-'
+            'compatibility/2006" mc:Ignorable="x" xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            f'name="{cache}" sourceName="{escape(column)}"><extLst><x:ext uri="{{2F2917AC-EB37-4324-AD4E-5DD8C200BD13}}" '
+            'xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"><x15:tableSlicerCache '
+            f'tableId="10" column="{colid[column]}"/></x:ext></extLst></slicerCacheDefinition>', encoding="utf-8")
+    (tmp / "xl" / "slicers" / "slicer1.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<slicers xmlns="http://schemas.microsoft.com/office/'
+        'spreadsheetml/2009/9/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'mc:Ignorable="x" xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' + "".join(sl)
+        + "</slicers>", encoding="utf-8")
+    return ct_add, [f"Segment_{re.sub(r'[^A-Za-z_]', '_', n.replace('é', 'e'))}" for n, *_ in SLICERS]
+
+
+# ================================================================ DataMashup
+def mashup(tmp, counts, now):
+    p = tmp / "customXml" / "item4.xml"
+    t = p.read_bytes().decode("utf-16")
+    m = re.search(r">([A-Za-z0-9+/=\s]+)</DataMashup>", t)
+    d = base64.b64decode(m.group(1))
+    o = 4
+    parts = []
+    for _ in range(4):
+        n, = struct.unpack_from("<I", d, o)
+        o += 4
+        parts.append(d[o:o + n])
+        o += n
+    pkg, perm, meta, endo = parts
+    z = zipfile.ZipFile(io.BytesIO(pkg))
+    files = {f: z.read(f) for f in z.namelist()}
+    sec = files["Formulas/Section1.m"].decode("utf-8-sig")
+    sec = sec.rstrip() + "\n"
+    allq = [("Camions_PQ", PQ.M_CAMIONS, PQ.CAMIONS_COLS, PQ.CAMIONS_TYPES, CAM)]
+    tnames = {"Liste_Creneaux": "TblCreneaux", "Liste_Semaines": "TblSemaines", "Liste_Caristes": "TblCaristes",
+              "Liste_Transporteurs": "TblTransporteurs"}
+    for q in ["Liste_Creneaux", "Liste_Semaines", "Liste_Caristes", "Liste_Transporteurs"]:
+        mm, cols, types = PQ.QUERIES[q]
+        allq.append((q, mm, cols, types, tnames[q]))
+    for q, mm, *_ in allq:
+        sec += f"\nshared {q} = {mm};\n"
+    files["Formulas/Section1.m"] = sec.encode("utf-8")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z2:
+        for f in ["Config/Package.xml", "[Content_Types].xml", "Formulas/Section1.m"]:
+            z2.writestr(f, files[f])
+    pkg = buf.getvalue()
+
+    mv, ml = struct.unpack_from("<II", meta, 0)
+    mx = meta[8:8 + ml].decode("utf-8")
+    rest = meta[8 + ml:]
+    items = ""
+    for q, _mm, cols, types, tname in allq:
+        names_json = escape("[" + ",".join(f'"{c}"' for c in cols) + "]", {'"': "&quot;"})
+        ids = ",".join(f'"Section1/{q}/AutoRemovedColumns1.{{{c},{i}}}"' for i, c in enumerate(cols))
+        rel = escape(f'{{"columnCount":{len(cols)},"keyColumnNames":[],"queryRelationships":[],"columnIdentities":[{ids}],'
+                     f'"ColumnCount":{len(cols)},"KeyColumnNames":[],"ColumnIdentities":[{ids}],"RelationshipInfo":[]}}',
+                     {'"': "&quot;"})
+        ftypes = base64.b64encode(bytes(types)).decode()
+        e = [("IsPrivate", "l0"), ("QueryID", f"s{uuid.uuid4()}"), ("FillEnabled", "l1"), ("FillObjectType", "sTable"),
+             ("FillToDataModelEnabled", "l0"), ("BufferNextRefresh", "l1"), ("ResultType", "sTable"),
+             ("NameUpdatedAfterFill", "l0"), ("NavigationStepName", "sNavigation"), ("FillTarget", f"s{tname}"),
+             ("FilledCompleteResultToWorksheet", "l1"), ("FillColumnNames", f"s{names_json}"),
+             ("FillColumnTypes", f"s{ftypes}"), ("FillLastUpdated", f"d{now}"), ("FillErrorCount", "l0"),
+             ("FillErrorCode", "sUnknown"), ("FillCount", f"l{counts[q]}"), ("FillStatus", "sComplete"),
+             ("RelationshipInfoContainer", f"s{rel}"), ("AddedToDataModel", "l0")]
+        items += (f"<Item><ItemLocation><ItemType>Formula</ItemType><ItemPath>Section1/{q}</ItemPath></ItemLocation>"
+                  "<StableEntries>" + "".join(f'<Entry Type="{a}" Value="{b}" />' for a, b in e)
+                  + "</StableEntries></Item>")
+    mx = mx.replace("</Items>", items + "</Items>")
+    mb = mx.encode("utf-8")
+    meta = struct.pack("<II", mv, len(mb)) + mb + rest
+    out = struct.pack("<I", 0)
+    for part in (pkg, perm, meta, endo):
+        out += struct.pack("<I", len(part)) + part
+    b64 = base64.b64encode(out).decode()
+    t = t[:m.start(1)] + b64 + t[m.end(1):]
+    p.write_bytes(("﻿" + t.lstrip("﻿")).encode("utf-16-le"))
+
+
+# ================================================================ main
+def main(src, dst):
+    work = Path(tempfile.mkdtemp())
+    tmp = work / "x"
+    with zipfile.ZipFile(src) as z:
+        z.extractall(tmp)
+    likp = pd.read_excel(src, sheet_name="LIKP_DATA")
+    vttk = pd.read_excel(src, sheet_name="VTTK_DATA")
+    cam = PQ.camions(likp, vttk)
+    lists = PQ.lists(cam)
+
+    # --- drop everything that is rebuilt
+    ws = tmp / "xl" / "worksheets"
+    keep = {"sheet2.xml": "sheet10.xml", "sheet3.xml": "sheet9.xml", "sheet6.xml": "sheet8.xml"}
+    for f in list(ws.glob("sheet*.xml")):
+        if f.name in keep:
+            f.rename(ws / ("_keep_" + keep[f.name]))
+        else:
+            f.unlink()
+    for f in list((ws / "_rels").glob("*.rels")):
+        if f.name[:-5] in keep:
+            f.rename(ws / "_rels" / ("_keep_" + keep[f.name[:-5]] + ".rels"))
+        else:
+            f.unlink()
+    for f in list(ws.glob("_keep_*")) + list((ws / "_rels").glob("_keep_*")):
+        f.rename(f.with_name(f.name[6:]))
+    for n in (3, 4, 6):
+        (tmp / "xl" / "tables" / f"table{n}.xml").unlink()
+    for d in ("charts", "drawings", "slicers", "slicerCaches"):
+        shutil.rmtree(tmp / "xl" / d, ignore_errors=True)
+    (tmp / "xl" / "calcChain.xml").unlink(missing_ok=True)
+    (tmp / "xl" / "drawings" / "_rels").mkdir(parents=True)
+    (tmp / "xl" / "worksheets" / "_rels").mkdir(exist_ok=True)
+
+    sb = StyleBook(tmp / "xl" / "styles.xml")
+    dx = add_dxfs(sb, [GOOD, WARN, CRIT, "FFF4A26B", "FF93C5FD"])
+    pnames = params_sheet(tmp, sb)
+    rng = {}
+    rng["Camions"] = camions_sheet(tmp, sb, cam)
+    rng["CreneauStats"] = creneau_sheet(tmp, sb, lists["Liste_Creneaux"])
+    rng["SemaineStats"] = semaine_sheet(tmp, sb, [[a, b] for a, b in lists["Liste_Semaines"]])
+    rng["CaristeStats"] = people_sheet(tmp, sb, lists["Liste_Caristes"], who="Cariste", T="TblCaristes",
+                                       part="sheet5.xml", table_no=13, qt_no=6, conn_id=6, qname="Liste_Caristes")
+    rng["TransporteurStats"] = people_sheet(tmp, sb, lists["Liste_Transporteurs"], who="Transporteur",
+                                            T="TblTransporteurs", part="sheet6.xml", table_no=14, qt_no=7, conn_id=7,
+                                            qname="Liste_Transporteurs")
+    knames = calc_sheet(tmp, sb)
+    guide_sheet(tmp, sb)
+    last_row = dashboard(tmp, sb, dx)
+    sb.save()
+    ct_charts, seg_names = charts_drawing_slicers(tmp)
+
+    # --- connections
+    p = tmp / "xl" / "connections.xml"
+    x = p.read_text(encoding="utf-8")
+    x = x.replace('saveData="1">', 'saveData="1" refreshOnLoad="1">')
+    for cid, q in [(3, "Camions_PQ"), (4, "Liste_Creneaux"), (5, "Liste_Semaines"), (6, "Liste_Caristes"),
+                   (7, "Liste_Transporteurs")]:
+        x = x.replace("</connections>", f'<connection id="{cid}" keepAlive="1" name="Requête - {q}" description='
+                      f'"Connexion à la requête « {q} » dans le classeur." type="5" refreshedVersion="8" background="1" '
+                      'saveData="1" refreshOnLoad="1"><dbPr connection="Provider=Microsoft.Mashup.OleDb.1;Data Source='
+                      f'$Workbook$;Location={q};Extended Properties=&quot;&quot;" command="SELECT * FROM [{q}]"/>'
+                      "</connection></connections>")
+    p.write_text(x, encoding="utf-8")
+
+    # --- workbook.xml
+    old = (tmp / "xl" / "workbook.xml").read_text(encoding="utf-8")
+    sheets = "".join(f'<sheet name="{escape(n)}" sheetId="{i + 1}"' + (f' state="{s}"' if s else "")
+                     + f' r:id="rId{i + 1}"/>' for i, (n, _p, s) in enumerate(SHEETS))
+    likp_ref = re.search(r'DonnéesExternes_1"[^>]*>([^<]+)<', old).group(1)
+    vttk_ref = re.search(r'DonnéesExternes_2"[^>]*>([^<]+)<', old).group(1)
+    names = [
+        (f'_xlnm.Print_Area" localSheetId="{IDX["Dashboard"]}', f"Dashboard!$A$1:$Z${last_row}"),
+        (f'DonnéesExternes_1" localSheetId="{IDX["LIKP_DATA"]}" hidden="1', likp_ref),
+        (f'DonnéesExternes_2" localSheetId="{IDX["VTTK_DATA"]}" hidden="1', vttk_ref),
+        (f'DonnéesExternes_3" localSheetId="{IDX["Camions"]}" hidden="1', f"Camions!${rng['Camions'].replace(':', ':$').replace('A1', 'A$1')}"),
+    ]
+    for cid, sname in [(4, "CreneauStats"), (5, "SemaineStats"), (6, "CaristeStats"), (7, "TransporteurStats")]:
+        a, b = rng[sname].split(":")
+        mb = re.match(r"([A-Z]+)(\d+)", b)
+        names.append((f'DonnéesExternes_{cid}" localSheetId="{IDX[sname]}" hidden="1',
+                      f"{sname}!$A$1:${mb.group(1)}${mb.group(2)}"))
+    a, b = rng["Camions"].split(":")
+    mb = re.match(r"([A-Z]+)(\d+)", b)
+    names[3] = (names[3][0], f"Camions!$A$1:${mb.group(1)}${mb.group(2)}")
+    for k_, v in sorted({**pnames, **knames}.items()):
+        names.append((k_, v))
+    for s in seg_names:
+        names.append((s, "#N/A"))
+    names.sort(key=lambda kv: kv[0].split('"')[0].lower())
+    dn = "".join(f'<definedName name="{a}">{escape(b)}</definedName>' for a, b in names)
+    nsl = len(SLICERS)
+    wb = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/'
+          'spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+          'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="x15" '
+          'xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">'
+          '<fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="30527"/><workbookPr defaultThemeVersion="166925"/>'
+          '<bookViews><workbookView xWindow="-120" yWindow="-120" windowWidth="29040" windowHeight="15720" activeTab="0"/>'
+          f'</bookViews><sheets>{sheets}</sheets><definedNames>{dn}</definedNames>'
+          '<calcPr calcId="191029" fullCalcOnLoad="1"/><extLst><ext uri="{46BE6895-7355-4a93-B00E-2C351335B9C9}" '
+          'xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"><x15:slicerCaches '
+          'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">'
+          + "".join(f'<x14:slicerCache r:id="rIdS{i}"/>' for i in range(1, nsl + 1))
+          + "</x15:slicerCaches></ext></extLst></workbook>")
+    (tmp / "xl" / "workbook.xml").write_text(wb, encoding="utf-8")
+
+    R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+    rels = [f'<Relationship Id="rId{i + 1}" Type="{R}worksheet" Target="worksheets/{pp}"/>'
+            for i, (_n, pp, _s) in enumerate(SHEETS)]
+    rels += [f'<Relationship Id="rIdS{i}" Type="http://schemas.microsoft.com/office/2007/relationships/slicerCache" '
+             f'Target="slicerCaches/slicerCache{i}.xml"/>' for i in range(1, nsl + 1)]
+    rels += [f'<Relationship Id="rIdT" Type="{R}theme" Target="theme/theme1.xml"/>',
+             f'<Relationship Id="rIdY" Type="{R}styles" Target="styles.xml"/>',
+             f'<Relationship Id="rIdSS" Type="{R}sharedStrings" Target="sharedStrings.xml"/>',
+             f'<Relationship Id="rIdCN" Type="{R}connections" Target="connections.xml"/>']
+    rels += [f'<Relationship Id="rIdX{i}" Type="{R}customXml" Target="../customXml/item{i}.xml"/>' for i in range(1, 5)]
+    (tmp / "xl" / "_rels" / "workbook.xml.rels").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/'
+        'package/2006/relationships">' + "".join(rels) + "</Relationships>", encoding="utf-8")
+
+    # --- content types
+    W = "application/vnd.openxmlformats-officedocument."
+    ov = [("/xl/workbook.xml", W + "spreadsheetml.sheet.main+xml")]
+    ov += [(f"/xl/worksheets/{pp}", W + "spreadsheetml.worksheet+xml") for _n, pp, _s in SHEETS]
+    ov += [(f"/xl/tables/table{n}.xml", W + "spreadsheetml.table+xml") for n in (1, 2, 5, 10, 11, 12, 13, 14)]
+    ov += [(f"/xl/queryTables/queryTable{n}.xml", W + "spreadsheetml.queryTable+xml") for n in range(1, 8)]
+    ov += [(f"/xl/slicerCaches/slicerCache{i}.xml", "application/vnd.ms-excel.slicerCache+xml") for i in range(1, nsl + 1)]
+    ov += [("/xl/slicers/slicer1.xml", "application/vnd.ms-excel.slicer+xml"),
+           ("/xl/drawings/drawing1.xml", W + "drawing+xml"),
+           ("/xl/theme/theme1.xml", W + "theme+xml"), ("/xl/styles.xml", W + "spreadsheetml.styles+xml"),
+           ("/xl/sharedStrings.xml", W + "spreadsheetml.sharedStrings+xml"),
+           ("/xl/connections.xml", W + "spreadsheetml.connections+xml"),
+           ("/docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml"),
+           ("/docProps/app.xml", W + "extended-properties+xml"),
+           ("/docProps/custom.xml", W + "custom-properties+xml")]
+    ov += [(f"/customXml/itemProps{i}.xml", W + "customXmlProperties+xml") for i in range(1, 5)]
+    ct = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/'
+          'package/2006/content-types"><Default Extension="bin" ContentType="application/vnd.openxmlformats-'
+          'officedocument.spreadsheetml.printerSettings"/><Default Extension="rels" ContentType="application/'
+          'vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+          + "".join(f'<Override PartName="{a}" ContentType="{b}"/>' for a, b in ov) + "".join(ct_charts) + "</Types>")
+    (tmp / "[Content_Types].xml").write_text(ct, encoding="utf-8")
+
+    titles = [n for n, _p, _s in SHEETS]
+    (tmp / "docProps" / "app.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Properties xmlns="http://schemas.openxmlformats.org/'
+        'officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'docPropsVTypes"><Application>Microsoft Excel</Application><DocSecurity>0</DocSecurity><ScaleCrop>false'
+        '</ScaleCrop><HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>Feuilles de calcul'
+        f'</vt:lpstr></vt:variant><vt:variant><vt:i4>{len(titles)}</vt:i4></vt:variant></vt:vector></HeadingPairs>'
+        f'<TitlesOfParts><vt:vector size="{len(titles)}" baseType="lpstr">'
+        + "".join(f"<vt:lpstr>{escape(t)}</vt:lpstr>" for t in titles)
+        + '</vt:vector></TitlesOfParts><LinksUpToDate>false</LinksUpToDate><SharedDoc>false</SharedDoc>'
+        '<HyperlinksChanged>false</HyperlinksChanged><AppVersion>16.0300</AppVersion></Properties>', encoding="utf-8")
+
+    # --- Exclusions sheet: not selected
+    p = ws / "sheet8.xml"
+    p.write_text(p.read_text(encoding="utf-8").replace(' tabSelected="1"', ""), encoding="utf-8")
+    for pp in ("sheet9.xml", "sheet10.xml"):
+        q = ws / pp
+        q.write_text(q.read_text(encoding="utf-8").replace(' tabSelected="1"', ""), encoding="utf-8")
+
+    counts = {"Camions_PQ": len(cam), **{k: len(v) for k, v in lists.items()}}
+    mashup(tmp, counts, dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"))
+
+    files = [f for f in tmp.rglob("*") if f.is_file()]
+    files.sort(key=lambda f: (f.name != "[Content_Types].xml", str(f)))
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in files:
+            z.write(f, f.relative_to(tmp).as_posix())
+    shutil.rmtree(work)
+    return cam
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2])

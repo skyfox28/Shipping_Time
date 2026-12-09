@@ -140,6 +140,8 @@ class Sheet:
         self.cells[key] = (kind, value, style)
 
     def block(self, rng, value=None, style=None, merge=True, first_style=None):
+        if ":" not in rng:
+            rng = f"{rng}:{rng}"
         a, b = rng.split(":")
         ma, mb = re.match(r"([A-Z]+)(\d+)", a), re.match(r"([A-Z]+)(\d+)", b)
         c1, r1, c2, r2 = cidx(ma.group(1)), int(ma.group(2)), cidx(mb.group(1)), int(mb.group(2))
