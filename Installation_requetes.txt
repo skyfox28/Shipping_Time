@@ -21,12 +21,13 @@ Sub InstallerRequetes()
     On Error GoTo 0
     AjouterRequete "Codes_Palettes", M_Codes_Palettes()
     AjouterRequete "ZM19_DATA", M_ZM19_DATA()
+    AjouterRequete "ZM19_Synthese", M_ZM19_Synthese()
     AjouterRequete "Camions_PQ", M_Camions_PQ()
     AjouterRequete "Liste_Creneaux", M_Liste_Creneaux()
     AjouterRequete "Liste_Semaines", M_Liste_Semaines()
     AjouterRequete "Liste_Caristes", M_Liste_Caristes()
     AjouterRequete "Liste_Transporteurs", M_Liste_Transporteurs()
-    ChargerTable "ZM19_DATA", "ZM19_DATA", "TblZM19", 6
+    ChargerTable "ZM19_Synthese", "ZM19_Synthese", "TblZM19S", 7
     ChargerTable "Camions_PQ", "Camions", "TblCamions", 20
     ChargerTable "Liste_Creneaux", "CreneauStats", "TblCreneaux", 1
     ChargerTable "Liste_Semaines", "SemaineStats", "TblSemaines", 2
@@ -36,7 +37,7 @@ Sub InstallerRequetes()
     On Error Resume Next
     For Each ws In wb.Worksheets
         For Each lo In ws.ListObjects
-            If lo.SourceType = xlSrcQuery Then lo.QueryTable.RefreshOnFileOpen = True
+            If lo.SourceType = xlSrcQuery Then lo.QueryTable.RefreshOnFileOpen = True: lo.QueryTable.BackgroundQuery = False
         Next lo
     Next ws
     On Error GoTo 0
@@ -166,31 +167,52 @@ Private Function M_ZM19_DATA() As String
     Dim s As String
     s = s & "let" & vbLf
     s = s & "    Chemin = ""P:\Distribution\LOG_MTX3\Répertoires_nominatifs\Galaad Poivey\Tool_Box\Shipping_Loading\ZM19\ZM19_DATA.xls""," & vbLf
-    s = s & "    Brut = Csv.Document(File.Contents(Chemin), [Delimiter = ""#(tab)"", Columns = 30, Encoding = 1200, QuoteStyle = QuoteStyle.None])," & vbLf
+    s = s & "    Brut = Csv.Document(File.Contents(Chemin), [Delimiter = ""#(tab)"", Columns = 20, Encoding = 1200, QuoteStyle = QuoteStyle.None])," & vbLf
     s = s & "    Txt = (v as any) as text => if v = null then """" else Text.Trim(Text.From(v))," & vbLf
-    s = s & "    Lignes = List.Transform(Table.ToRows(Brut), (r) => List.Transform(r, Txt))," & vbLf
-    s = s & "    PosEnt = List.PositionOf(List.Transform(Lignes, (r) => List.Contains(r, ""Document"") and List.Contains(r, ""Exp"")), true)," & vbLf
-    s = s & "    Ent = Lignes{PosEnt}," & vbLf
-    s = s & "    iUM = List.PositionOf(Ent, ""Uté stckage"")," & vbLf
-    s = s & "    iTyp = List.PositionOf(Ent, ""Typ Pal"")," & vbLf
-    s = s & "    iDoc = List.PositionOf(Ent, ""Document"")," & vbLf
-    s = s & "    iExp = List.PositionOf(Ent, ""Exp"")," & vbLf
-    s = s & "    iDat = List.PositionOf(Ent, ""Date"")," & vbLf
-    s = s & "    iNom = List.PositionOf(Ent, ""Nom 1"")," & vbLf
-    s = s & "    Val = (r as list, i as number) as text => if i < 0 then """" else r{i}," & vbLf
-    s = s & "    Donnees = List.Skip(Lignes, PosEnt + 1)," & vbLf
-    s = s & "    Utiles = List.Select(Donnees, (r) => r{iDoc} <> """" and Text.Select(r{iDoc}, {""0""..""9""}) = r{iDoc})," & vbLf
-    s = s & "    Rows = List.Transform(Utiles, (r) => {Val(r, iUM), Val(r, iTyp), r{iDoc}, Val(r, iExp), Val(r, iDat), Val(r, iNom)})," & vbLf
-    s = s & "    T = Table.FromRows(Rows, {""UM"", ""Code palette"", ""Livraison"", ""N° transport"", ""DateTxt"", ""Destinataire""})," & vbLf
-    s = s & "    D = Table.AddColumn(T, ""Date"", each try #date(Number.From(Text.End([DateTxt], 4))," & vbLf
+    s = s & "    Tete = List.Transform(Table.ToRows(Table.FirstN(Brut, 300)), (r) => List.Transform(r, Txt))," & vbLf
+    s = s & "    PosEnt = List.PositionOf(List.Transform(Tete, (r) => List.Contains(r, ""Document"") and List.Contains(r, ""Exp"")), true)," & vbLf
+    s = s & "    Ent = Tete{PosEnt}," & vbLf
+    s = s & "    ColDe = (nom as text) as text => ""Column"" & Text.From(List.PositionOf(Ent, nom) + 1)," & vbLf
+    s = s & "    Sel = Table.SelectColumns(Table.Skip(Brut, PosEnt + 1)," & vbLf
+    s = s & "            {ColDe(""Uté stckage""), ColDe(""Typ Pal""), ColDe(""Document""), ColDe(""Exp""), ColDe(""Date"")})," & vbLf
+    s = s & "    Ren = Table.RenameColumns(Sel, {{ColDe(""Uté stckage""), ""UM""}, {ColDe(""Typ Pal""), ""Code palette""}," & vbLf
+    s = s & "            {ColDe(""Document""), ""Livraison""}, {ColDe(""Exp""), ""N° transport""}, {ColDe(""Date""), ""DateTxt""}})," & vbLf
+    s = s & "    Nettoye = Table.TransformColumns(Ren, {{""UM"", Txt, type text}, {""Code palette"", Txt, type text}," & vbLf
+    s = s & "            {""Livraison"", Txt, type text}, {""N° transport"", Txt, type text}, {""DateTxt"", Txt, type text}})," & vbLf
+    s = s & "    Utiles = Table.SelectRows(Nettoye, each [Livraison] <> """" and Text.Select([Livraison], {""0""..""9""}) = [Livraison])," & vbLf
+    s = s & "    D = Table.AddColumn(Utiles, ""Date"", each try #date(Number.From(Text.End([DateTxt], 4))," & vbLf
     s = s & "            Number.From(Text.Middle([DateTxt], 3, 2)), Number.From(Text.Start([DateTxt], 2))) otherwise null, type nullable date)," & vbLf
-    s = s & "    S = Table.SelectColumns(D, {""UM"", ""Code palette"", ""Livraison"", ""N° transport"", ""Date"", ""Destinataire""})," & vbLf
-    s = s & "    U = Table.Distinct(S, {""UM"", ""Livraison""})," & vbLf
-    s = s & "    R = Table.TransformColumnTypes(U, {{""UM"", type text}, {""Code palette"", type text}, {""Livraison"", type text}," & vbLf
-    s = s & "            {""N° transport"", type text}, {""Destinataire"", type text}})" & vbLf
+    s = s & "    S = Table.SelectColumns(D, {""UM"", ""Code palette"", ""Livraison"", ""N° transport"", ""Date""})," & vbLf
+    s = s & "    U = Table.Distinct(S, {""UM"", ""Livraison""})" & vbLf
+    s = s & "in" & vbLf
+    s = s & "    U" & vbLf
+    M_ZM19_DATA = s
+End Function
+
+Private Function M_ZM19_Synthese() As String
+    Dim s As String
+    s = s & "let" & vbLf
+    s = s & "    TxtId = (v as any) as text =>" & vbLf
+    s = s & "        if v = null then """" else if v is number then Number.ToText(v, ""0"") else Text.Trim(Text.From(v))," & vbLf
+    s = s & "    Z0 = Table.Buffer(ZM19_DATA)," & vbLf
+    s = s & "    Codes = Table.Buffer(Codes_Palettes)," & vbLf
+    s = s & "    Trs = Table.Buffer(Table.FromColumns({List.Distinct(List.Transform(Table.Column(VTTK_DATA, ""Nº du transport""), TxtId))}, {""KTr""}))," & vbLf
+    s = s & "    Livs = Table.Buffer(Table.FromColumns({List.Distinct(List.Transform(Table.Column(LIKP_DATA, ""Livraison""), TxtId))}, {""KLiv""}))," & vbLf
+    s = s & "    J1 = Table.Join(Z0, ""N° transport"", Trs, ""KTr"", JoinKind.LeftOuter)," & vbLf
+    s = s & "    J2 = Table.Join(J1, ""Livraison"", Livs, ""KLiv"", JoinKind.LeftOuter)," & vbLf
+    s = s & "    J3 = Table.Join(J2, ""Code palette"", Codes, ""CodeTxt"", JoinKind.LeftOuter)," & vbLf
+    s = s & "    A = Table.AddColumn(J3, ""Rattachée"", each if [KTr] <> null or [KLiv] <> null then ""Oui"" else ""Non"", type text)," & vbLf
+    s = s & "    B = Table.AddColumn(A, ""Code connu"", each if [CodeTxt] <> null then ""Oui"" else ""Non"", type text)," & vbLf
+    s = s & "    C = Table.AddColumn(B, ""NbPal"", each if [Pal] = null then 1 else [Pal], type number)," & vbLf
+    s = s & "    G = Table.Group(C, {""Code palette"", ""Code connu"", ""Rattachée""}, {" & vbLf
+    s = s & "            {""Nb UM"", each Table.RowCount(_), Int64.Type}," & vbLf
+    s = s & "            {""Palettes"", each List.Sum([NbPal]), type number}," & vbLf
+    s = s & "            {""Première date"", each List.Min([Date]), type nullable date}," & vbLf
+    s = s & "            {""Dernière date"", each List.Max([Date]), type nullable date}})," & vbLf
+    s = s & "    R = Table.Sort(G, {{""Rattachée"", Order.Descending}, {""Nb UM"", Order.Descending}})" & vbLf
     s = s & "in" & vbLf
     s = s & "    R" & vbLf
-    M_ZM19_DATA = s
+    M_ZM19_Synthese = s
 End Function
 
 Private Function M_Camions_PQ() As String
@@ -223,16 +245,22 @@ Private Function M_Camions_PQ() As String
     s = s & "    TxtId = (v as any) as text =>" & vbLf
     s = s & "        if v = null then """" else if v is number then Number.ToText(v, ""0"") else Text.Trim(Text.From(v))," & vbLf
     s = s & "" & vbLf
+    s = s & "    // sources lues une seule fois (mémoire tampon)" & vbLf
+    s = s & "    Likp = Table.Buffer(LIKP_DATA)," & vbLf
+    s = s & "    Vttk = Table.Buffer(VTTK_DATA)," & vbLf
+    s = s & "    Codes = Table.Buffer(Codes_Palettes)," & vbLf
+    s = s & "    CodesRec = Record.FromList(Codes[Pal], Codes[CodeTxt])," & vbLf
+    s = s & "" & vbLf
     s = s & "    // ---- ZM19 : une ligne par unité de manutention -> nombre de palettes (table CodesPalettes)" & vbLf
-    s = s & "    Z1 = Table.NestedJoin(ZM19_DATA, {""Code palette""}, Codes_Palettes, {""CodeTxt""}, ""CP"", JoinKind.LeftOuter)," & vbLf
-    s = s & "    Z2 = Table.AddColumn(Z1, ""Pal"", each if Table.IsEmpty([CP]) then 1 else [CP]{0}[Pal], type number)," & vbLf
+    s = s & "    Z2 = Table.Buffer(Table.AddColumn(Table.SelectColumns(ZM19_DATA, {""Code palette"", ""Livraison"", ""N° transport""})," & vbLf
+    s = s & "            ""Pal"", each Record.FieldOrDefault(CodesRec, [#""Code palette""], 1), type number))," & vbLf
     s = s & "    ZLv = Table.Group(Z2, {""Livraison""}, {{""ZPalL"", each List.Sum([Pal]), type number}})," & vbLf
-    s = s & "    ZLv2 = Table.RenameColumns(ZLv, {{""Livraison"", ""ZLiv""}})," & vbLf
+    s = s & "    ZLv2 = Table.Buffer(Table.RenameColumns(ZLv, {{""Livraison"", ""ZLiv""}}))," & vbLf
     s = s & "    ZTr = Table.Group(Z2, {""N° transport""}, {{""ZPalT"", each List.Sum([Pal]), type number}})," & vbLf
-    s = s & "    ZTr2 = Table.RenameColumns(ZTr, {{""N° transport"", ""ZTr""}})," & vbLf
+    s = s & "    ZTr2 = Table.Buffer(Table.RenameColumns(ZTr, {{""N° transport"", ""ZTr""}}))," & vbLf
     s = s & "" & vbLf
     s = s & "    // ---- LIKP : une ligne par livraison -> une ligne par camion" & vbLf
-    s = s & "    L1 = Table.AddColumn(LIKP_DATA, ""PlanStart"", each ToDT([#""Date de chargement""], [#""Heure chargement""], false))," & vbLf
+    s = s & "    L1 = Table.AddColumn(Likp, ""PlanStart"", each ToDT([#""Date de chargement""], [#""Heure chargement""], false))," & vbLf
     s = s & "    L2 = Table.AddColumn(L1, ""SM"", each ToDT([#""Date réelle MS""], [#""Heure sortie march.""], true))," & vbLf
     s = s & "    L3 = Table.SelectRows(L2, each [PlanStart] <> null and [#""Itinéraire""] <> null)," & vbLf
     s = s & "    L4 = Table.AddColumn(L3, ""Clé"", each KeyOf([#""Itinéraire""], [PlanStart]), type text)," & vbLf
@@ -248,7 +276,7 @@ Private Function M_Camions_PQ() As String
     s = s & "        {""PalL"", each List.Sum(List.RemoveNulls([ZPalL])), type nullable number}})," & vbLf
     s = s & "" & vbLf
     s = s & "    // ---- VTTK : une ligne par bon de chargement -> une ligne par camion" & vbLf
-    s = s & "    V1 = Table.AddColumn(VTTK_DATA, ""PlanStart"", each ToDT([#""Date planif. enreg.""], [#""HrePlanifDébutCharg.""], false))," & vbLf
+    s = s & "    V1 = Table.AddColumn(Vttk, ""PlanStart"", each ToDT([#""Date planif. enreg.""], [#""HrePlanifDébutCharg.""], false))," & vbLf
     s = s & "    V2 = Table.AddColumn(V1, ""PlanEnd0"", each ToDT([#""Date planif. enreg.""], [#""HrePlanif. FinCharg.""], true))," & vbLf
     s = s & "    V3 = Table.AddColumn(V2, ""PlanEnd"", each" & vbLf
     s = s & "            if [PlanEnd0] = null or [PlanStart] = null then null" & vbLf
@@ -314,7 +342,7 @@ End Function
 Private Function M_Liste_Creneaux() As String
     Dim s As String
     s = s & "let" & vbLf
-    s = s & "    S = Camions_PQ," & vbLf
+    s = s & "    S = Table.Buffer(Table.SelectColumns(Camions_PQ, {""Heure créneau""}))," & vbLf
     s = s & "    V = List.Sort(List.Distinct(List.RemoveNulls(Table.Column(S, ""Heure créneau""))))," & vbLf
     s = s & "    T = Table.FromList(V, Splitter.SplitByNothing(), {""Heure""})," & vbLf
     s = s & "    R = Table.TransformColumnTypes(T, {{""Heure"", Int64.Type}})" & vbLf
@@ -337,7 +365,7 @@ End Function
 Private Function M_Liste_Caristes() As String
     Dim s As String
     s = s & "let" & vbLf
-    s = s & "    S = Camions_PQ," & vbLf
+    s = s & "    S = Table.Buffer(Table.SelectColumns(Camions_PQ, {""Cariste""}))," & vbLf
     s = s & "    V = List.Sort(List.Distinct(List.RemoveNulls(Table.Column(S, ""Cariste""))))," & vbLf
     s = s & "    T = Table.FromList(V, Splitter.SplitByNothing(), {""Cariste""})," & vbLf
     s = s & "    R = Table.TransformColumnTypes(T, {{""Cariste"", type text}})" & vbLf
@@ -349,7 +377,7 @@ End Function
 Private Function M_Liste_Transporteurs() As String
     Dim s As String
     s = s & "let" & vbLf
-    s = s & "    S = Camions_PQ," & vbLf
+    s = s & "    S = Table.Buffer(Table.SelectColumns(Camions_PQ, {""Transporteur""}))," & vbLf
     s = s & "    V = List.Sort(List.Distinct(List.RemoveNulls(Table.Column(S, ""Transporteur""))))," & vbLf
     s = s & "    T = Table.FromList(V, Splitter.SplitByNothing(), {""Transporteur""})," & vbLf
     s = s & "    R = Table.TransformColumnTypes(T, {{""Transporteur"", type text}})" & vbLf

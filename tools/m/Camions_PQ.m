@@ -26,16 +26,22 @@ let
     TxtId = (v as any) as text =>
         if v = null then "" else if v is number then Number.ToText(v, "0") else Text.Trim(Text.From(v)),
 
+    // sources lues une seule fois (mémoire tampon)
+    Likp = Table.Buffer(LIKP_DATA),
+    Vttk = Table.Buffer(VTTK_DATA),
+    Codes = Table.Buffer(Codes_Palettes),
+    CodesRec = Record.FromList(Codes[Pal], Codes[CodeTxt]),
+
     // ---- ZM19 : une ligne par unité de manutention -> nombre de palettes (table CodesPalettes)
-    Z1 = Table.NestedJoin(ZM19_DATA, {"Code palette"}, Codes_Palettes, {"CodeTxt"}, "CP", JoinKind.LeftOuter),
-    Z2 = Table.AddColumn(Z1, "Pal", each if Table.IsEmpty([CP]) then 1 else [CP]{0}[Pal], type number),
+    Z2 = Table.Buffer(Table.AddColumn(Table.SelectColumns(ZM19_DATA, {"Code palette", "Livraison", "N° transport"}),
+            "Pal", each Record.FieldOrDefault(CodesRec, [#"Code palette"], 1), type number)),
     ZLv = Table.Group(Z2, {"Livraison"}, {{"ZPalL", each List.Sum([Pal]), type number}}),
-    ZLv2 = Table.RenameColumns(ZLv, {{"Livraison", "ZLiv"}}),
+    ZLv2 = Table.Buffer(Table.RenameColumns(ZLv, {{"Livraison", "ZLiv"}})),
     ZTr = Table.Group(Z2, {"N° transport"}, {{"ZPalT", each List.Sum([Pal]), type number}}),
-    ZTr2 = Table.RenameColumns(ZTr, {{"N° transport", "ZTr"}}),
+    ZTr2 = Table.Buffer(Table.RenameColumns(ZTr, {{"N° transport", "ZTr"}})),
 
     // ---- LIKP : une ligne par livraison -> une ligne par camion
-    L1 = Table.AddColumn(LIKP_DATA, "PlanStart", each ToDT([#"Date de chargement"], [#"Heure chargement"], false)),
+    L1 = Table.AddColumn(Likp, "PlanStart", each ToDT([#"Date de chargement"], [#"Heure chargement"], false)),
     L2 = Table.AddColumn(L1, "SM", each ToDT([#"Date réelle MS"], [#"Heure sortie march."], true)),
     L3 = Table.SelectRows(L2, each [PlanStart] <> null and [#"Itinéraire"] <> null),
     L4 = Table.AddColumn(L3, "Clé", each KeyOf([#"Itinéraire"], [PlanStart]), type text),
@@ -51,7 +57,7 @@ let
         {"PalL", each List.Sum(List.RemoveNulls([ZPalL])), type nullable number}}),
 
     // ---- VTTK : une ligne par bon de chargement -> une ligne par camion
-    V1 = Table.AddColumn(VTTK_DATA, "PlanStart", each ToDT([#"Date planif. enreg."], [#"HrePlanifDébutCharg."], false)),
+    V1 = Table.AddColumn(Vttk, "PlanStart", each ToDT([#"Date planif. enreg."], [#"HrePlanifDébutCharg."], false)),
     V2 = Table.AddColumn(V1, "PlanEnd0", each ToDT([#"Date planif. enreg."], [#"HrePlanif. FinCharg."], true)),
     V3 = Table.AddColumn(V2, "PlanEnd", each
             if [PlanEnd0] = null or [PlanStart] = null then null

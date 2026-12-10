@@ -74,7 +74,7 @@ SHEETS = [
     ("Codes_Palettes", "sheet13.xml", None),
     ("LIKP_DATA", "sheet9.xml", None),
     ("VTTK_DATA", "sheet10.xml", None),
-    ("ZM19_DATA", "sheet14.xml", None),
+    ("ZM19_Synthese", "sheet14.xml", None),
     ("_Calc", "sheet12.xml", "hidden"),
 ]
 IDX = {n: i for i, (n, _, _) in enumerate(SHEETS)}
@@ -155,7 +155,7 @@ def add_dxfs(sb, colors):
 # table-like references (Tbl[[#This Row],[Col]] / Tbl[Col]); resolve() turns
 # them into INDEX(col,ROW()) / whole-column references, which survive the
 # cells Excel inserts when a query table grows.
-CAP = {"TblCamions": 5000, "TblCreneaux": 40, "TblSemaines": 260, "TblCaristes": 150, "TblTransporteurs": 150, "TblZM19": 15000}
+CAP = {"TblCamions": 5000, "TblCreneaux": 40, "TblSemaines": 260, "TblCaristes": 150, "TblTransporteurs": 150, "TblZM19S": 300}
 PSEUDO = {}   # table -> (sheet, {column: letter}, last row)
 
 THIS_RE = re.compile(r"(Tbl\w+)\[\[#This Row\],\[([^\]]+)\]\]")
@@ -394,21 +394,16 @@ def people_sheet(tmp, sb, values, *, who, T, part, sheet, table_no, qt_no, conn_
                              tab="FF6A4CE2", hstyle=k["head"], cstyle=k["chead"])
 
 
-def zm19_sheet(tmp, sb, zm):
-    T = "TblZM19"
-    r = lambda c: this(T, c)  # noqa: E731
-    m = f'MATCH({r("Code palette")},CodesPalettes[Code],0)'
-    calc = [("Nb palettes", f'IFERROR(INDEX(CodesPalettes[Nb palettes],{m}),1)'),
-            ("Code connu", f'IF(ISNUMBER({m}),1,0)'),
-            ("Rattachée", f'IF(OR(COUNTIF(VTTK_DATA[Nº du transport],{r("N° transport")})>0,'
-                          f'COUNTIF(LIKP_DATA[Livraison],{r("Livraison")})>0),1,0)')]
+def zm19_sheet(tmp, sb, synth):
+    """Small summary of ZM19 (the raw lines stay in the connection-only query ZM19_DATA)."""
     k = table_styles(sb)
-    st = {"Date": k["date"], "Nb palettes": k["int"], "Code connu": k["flag"], "Rattachée": k["flag"]}
-    w = {"UM": 13, "Code palette": 10, "Livraison": 12, "N° transport": 13, "Date": 11, "Destinataire": 34,
-         "Nb palettes": 9, "Code connu": 8, "Rattachée": 9}
-    rows = zm[PQ.ZM19_COLS].astype(object).where(zm[PQ.ZM19_COLS].notna(), None).values.tolist()
-    return query_table_parts(tmp, sb, part="sheet14.xml", sheet="ZM19_DATA", tname=T, data=(PQ.ZM19_COLS, rows),
-                             calc=calc, styles=st, widths=w, tab="FFE76624", hstyle=k["head"], cstyle=k["chead"])
+    st = {"Première date": k["date"], "Dernière date": k["date"], "Nb UM": k["int"], "Palettes": k["int"]}
+    w = {"Code palette": 12, "Code connu": 10, "Rattachée": 10, "Nb UM": 10, "Palettes": 10, "Première date": 12,
+         "Dernière date": 12}
+    rows = synth[PQ.ZM19_SYNTH_COLS].astype(object).where(synth[PQ.ZM19_SYNTH_COLS].notna(), None).values.tolist()
+    return query_table_parts(tmp, sb, part="sheet14.xml", sheet="ZM19_Synthese", tname="TblZM19S",
+                             data=(PQ.ZM19_SYNTH_COLS, rows), calc=[], styles=st, widths=w, tab="FFE76624",
+                             hstyle=k["head"], cstyle=k["chead"])
 
 
 def codes_sheet(tmp, sb):
@@ -434,7 +429,7 @@ def codes_sheet(tmp, sb):
         sh.set(f"C{i}", d, txt)
         sh.set(f"D{i}", nb, num)
         sh.set(f"E{i}", site, txt)
-        sh.set(f"F{i}", "=COUNTIFS(TblZM19[Code palette],CodesPalettes[[#This Row],[Code]],TblZM19[Rattachée],1)", cnt)
+        sh.set(f"F{i}", "=SUMPRODUCT((ZM19_Synthese!$A$2:$A$300=CodesPalettes[[#This Row],[Code]])*(ZM19_Synthese!$C$2:$C$300=\"Oui\"),ZM19_Synthese!$D$2:$D$300)", cnt)
     last = 5 + n
     sh.set(f"H5", "UM au code inconnu", h)
     sh.set(f"H6", "=K_ZInc", sb.xf(14, True, color="FFDC3C3D", halign="center", fmt="0"))
@@ -445,6 +440,9 @@ def codes_sheet(tmp, sb):
     sh.set("H11", "livraison et transport absents des fichiers LIKP / VTTK : pas comptées", sb.xf(9, italic=True,
                                                                                                color="FF6B7280", wrap=True))
     sh.heights[11] = 40
+    sh.set("H13", "Période ZM19", h)
+    sh.set("H14", '=IF(ISNUMBER(K_ZD1),' + date_txt("K_ZD1") + '&" → "&' + date_txt("K_ZD2") + ',"—")',
+           sb.xf(10, True, color=BLACK, halign="center"))
     sh.heights[3] = 44
     sh.heights[7] = 40
     tail = '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>'
@@ -515,7 +513,8 @@ GUIDE = [
      "FE050 = 2, FA000 = 0…) donne le nombre de palettes (onglet Codes_Palettes, modifiable). Elle est rattachée "
      "au camion par le n° de transport (VTTK) et, à défaut, par le n° de livraison (LIKP). Min / palette = temps "
      "de chargement ÷ palettes (mesures valides seulement). Les UM dont ni le transport ni la livraison ne sont "
-     "dans les fichiers LIKP / VTTK sont ignorées (colonne Rattachée = 0 dans ZM19_DATA).", ""),
+     "dans les fichiers LIKP / VTTK sont ignorées. Onglet ZM19_Synthese : UM par code support, rattachées ou non, "
+     "et période couverte par l'export ZM19 (les lignes brutes restent dans la requête ZM19_DATA, non chargée).", ""),
     ("Dashboard, page 3 « Palettes et temps de chargement » : temps moyen par tranche de palettes, nuage de points "
      "(un point = un camion) avec sa tendance. Temps par palette en plus = pente de la tendance ; temps fixe = temps "
      "qui ne dépend pas des palettes ; lien palettes ↔ temps (R²) = part des écarts de temps expliquée par le nombre "
@@ -553,7 +552,7 @@ GUIDE = [
     ("Exclusions : créneaux à ignorer (itinéraire + heure prévue) — ils sont retirés de tous les indicateurs.", ""),
     ("Codes_Palettes : correspondance code support → nombre de palettes (cellules jaunes) et nombre d'UM ZM19 "
      "dont le code est inconnu.", ""),
-    ("LIKP_DATA / VTTK_DATA / ZM19_DATA : données brutes chargées par Power Query — ne pas modifier à la main.", ""),
+    ("LIKP_DATA / VTTK_DATA : données brutes chargées par Power Query — ne pas modifier à la main.", ""),
     ("Requêtes (Données > Requêtes et connexions) : LIKP_DATA et VTTK_DATA lisent les fichiers ; Camions_PQ et "
      "les listes en découlent. Pour changer de dossier, modifiez la source de LIKP_DATA / VTTK_DATA uniquement.", ""),
 ]
@@ -623,9 +622,11 @@ def calc_sheet(tmp, sb):
         ("K_PalCam", "Palettes / camion", 'IF(K_NPal=0,"",K_Pal/K_NPal)'),
         ("K_MinPal", "Minutes / palette", f'IFERROR(SUMIFS({C("TC (min)")},{BASE},{C("Mesure valide")},1,{C("Palettes")},">0")'
                                           f'/SUMIFS({C("Palettes")},{BASE},{C("Mesure valide")},1,{C("Palettes")},">0"),"")'),
-        ("K_NZ", "UM ZM19 rattachées", 'COUNTIFS(TblZM19[Rattachée],1)'),
-        ("K_ZHors", "UM ZM19 hors LIKP / VTTK", 'COUNTIFS(TblZM19[Rattachée],0)'),
-        ("K_ZInc", "UM ZM19 au code inconnu", 'COUNTIFS(TblZM19[Code connu],0,TblZM19[Rattachée],1)'),
+        ("K_NZ", "UM ZM19 rattachées", 'SUMIFS(TblZM19S[Nb UM],TblZM19S[Rattachée],"Oui")'),
+        ("K_ZHors", "UM ZM19 hors LIKP / VTTK", 'SUMIFS(TblZM19S[Nb UM],TblZM19S[Rattachée],"Non")'),
+        ("K_ZInc", "UM ZM19 au code inconnu", 'SUMIFS(TblZM19S[Nb UM],TblZM19S[Code connu],"Non",TblZM19S[Rattachée],"Oui")'),
+        ("K_ZD1", "ZM19 : première date", '_xlfn.MINIFS(TblZM19S[Première date],TblZM19S[Nb UM],">0")'),
+        ("K_ZD2", "ZM19 : dernière date", '_xlfn.MAXIFS(TblZM19S[Dernière date],TblZM19S[Nb UM],">0")'),
         ("K_PN", "Analyse palettes : camions", f'COUNTIFS({C("Analyse pal.")},1)'),
         ("K_PSx", "Σ palettes", f'SUMIFS({C("Palettes")},{C("Analyse pal.")},1)'),
         ("K_PSy", "Σ TC", f'SUMIFS({C("TC (min)")},{C("Analyse pal.")},1)'),
@@ -1024,7 +1025,8 @@ def dashboard(tmp, sb, dx):
          '=IF(K_PR2="","",IF(K_PR2>=0.5,"lien FORT",IF(K_PR2>=0.25,"lien MOYEN","lien FAIBLE"))&" : les palettes '
          'expliquent "&TEXT(K_PR2*100,"0")&" % des écarts de temps")', accent=BLUE, size=20)
     card(4, P, "CAMIONS ANALYSÉS", "=K_PN", INT,
-         '="mesures valides avec palettes ZM19 · "&K_ZHors&" UM ZM19 hors LIKP/VTTK ignorées"', accent=GREY, size=20)
+         '="mesures valides avec palettes · ZM19 "&IF(ISNUMBER(K_ZD1),' + dm("K_ZD1") + '&" → "&' + dm("K_ZD2")
+         + ',"—")&" · "&K_ZHors&" UM hors LIKP/VTTK ignorées"', accent=GREY, size=20)
 
     sh.block("B125:L125", "TEMPS DE CHARGEMENT PAR TRANCHE DE PALETTES", S["section"])
     sh.block("N125:Y125", "TEMPS MOYEN SELON LE NOMBRE DE PALETTES", S["section"])
@@ -1322,7 +1324,8 @@ def vba_str(text):
 
 def vba_installer():
     queries = [("Codes_Palettes", PQ.M_CODES, None, None, 0),
-               ("ZM19_DATA", PQ.M_ZM19, "ZM19_DATA", "TblZM19", len(PQ.ZM19_COLS)),
+               ("ZM19_DATA", PQ.M_ZM19, None, None, 0),
+               ("ZM19_Synthese", PQ.M_ZM19_SYNTH, "ZM19_Synthese", "TblZM19S", len(PQ.ZM19_SYNTH_COLS)),
                ("Camions_PQ", PQ.M_CAMIONS, "Camions", CAM, len(PQ.CAMIONS_COLS)),
                ("Liste_Creneaux", PQ.QUERIES["Liste_Creneaux"][0], "CreneauStats", "TblCreneaux", 1),
                ("Liste_Semaines", PQ.QUERIES["Liste_Semaines"][0], "SemaineStats", "TblSemaines", 2),
@@ -1367,7 +1370,7 @@ def vba_installer():
         "    On Error Resume Next",
         "    For Each ws In wb.Worksheets",
         "        For Each lo In ws.ListObjects",
-        "            If lo.SourceType = xlSrcQuery Then lo.QueryTable.RefreshOnFileOpen = True",
+        "            If lo.SourceType = xlSrcQuery Then lo.QueryTable.RefreshOnFileOpen = True: lo.QueryTable.BackgroundQuery = False",
         "        Next lo",
         "    Next ws",
         "    On Error GoTo 0",
@@ -1529,7 +1532,7 @@ def main(src, dst, zm_path=None):
     rng["TransporteurStats"] = people_sheet(tmp, sb, lists["Liste_Transporteurs"], who="Transporteur",
                                             T="TblTransporteurs", part="sheet6.xml", sheet="TransporteurStats", table_no=14, qt_no=7, conn_id=7,
                                             qname="Liste_Transporteurs")
-    rng["ZM19_DATA"] = zm19_sheet(tmp, sb, zm)
+    rng["ZM19_Synthese"] = zm19_sheet(tmp, sb, PQ.zm19_synth(zm, likp, vttk))
     codes_sheet(tmp, sb)
     knames = calc_sheet(tmp, sb)
     guide_sheet(tmp, sb)

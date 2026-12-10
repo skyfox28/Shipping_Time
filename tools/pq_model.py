@@ -38,16 +38,22 @@ M_CAMIONS = r'''let
     TxtId = (v as any) as text =>
         if v = null then "" else if v is number then Number.ToText(v, "0") else Text.Trim(Text.From(v)),
 
+    // sources lues une seule fois (mémoire tampon)
+    Likp = Table.Buffer(LIKP_DATA),
+    Vttk = Table.Buffer(VTTK_DATA),
+    Codes = Table.Buffer(Codes_Palettes),
+    CodesRec = Record.FromList(Codes[Pal], Codes[CodeTxt]),
+
     // ---- ZM19 : une ligne par unité de manutention -> nombre de palettes (table CodesPalettes)
-    Z1 = Table.NestedJoin(ZM19_DATA, {"Code palette"}, Codes_Palettes, {"CodeTxt"}, "CP", JoinKind.LeftOuter),
-    Z2 = Table.AddColumn(Z1, "Pal", each if Table.IsEmpty([CP]) then 1 else [CP]{0}[Pal], type number),
+    Z2 = Table.Buffer(Table.AddColumn(Table.SelectColumns(ZM19_DATA, {"Code palette", "Livraison", "N° transport"}),
+            "Pal", each Record.FieldOrDefault(CodesRec, [#"Code palette"], 1), type number)),
     ZLv = Table.Group(Z2, {"Livraison"}, {{"ZPalL", each List.Sum([Pal]), type number}}),
-    ZLv2 = Table.RenameColumns(ZLv, {{"Livraison", "ZLiv"}}),
+    ZLv2 = Table.Buffer(Table.RenameColumns(ZLv, {{"Livraison", "ZLiv"}})),
     ZTr = Table.Group(Z2, {"N° transport"}, {{"ZPalT", each List.Sum([Pal]), type number}}),
-    ZTr2 = Table.RenameColumns(ZTr, {{"N° transport", "ZTr"}}),
+    ZTr2 = Table.Buffer(Table.RenameColumns(ZTr, {{"N° transport", "ZTr"}})),
 
     // ---- LIKP : une ligne par livraison -> une ligne par camion
-    L1 = Table.AddColumn(LIKP_DATA, "PlanStart", each ToDT([#"Date de chargement"], [#"Heure chargement"], false)),
+    L1 = Table.AddColumn(Likp, "PlanStart", each ToDT([#"Date de chargement"], [#"Heure chargement"], false)),
     L2 = Table.AddColumn(L1, "SM", each ToDT([#"Date réelle MS"], [#"Heure sortie march."], true)),
     L3 = Table.SelectRows(L2, each [PlanStart] <> null and [#"Itinéraire"] <> null),
     L4 = Table.AddColumn(L3, "Clé", each KeyOf([#"Itinéraire"], [PlanStart]), type text),
@@ -63,7 +69,7 @@ M_CAMIONS = r'''let
         {"PalL", each List.Sum(List.RemoveNulls([ZPalL])), type nullable number}}),
 
     // ---- VTTK : une ligne par bon de chargement -> une ligne par camion
-    V1 = Table.AddColumn(VTTK_DATA, "PlanStart", each ToDT([#"Date planif. enreg."], [#"HrePlanifDébutCharg."], false)),
+    V1 = Table.AddColumn(Vttk, "PlanStart", each ToDT([#"Date planif. enreg."], [#"HrePlanifDébutCharg."], false)),
     V2 = Table.AddColumn(V1, "PlanEnd0", each ToDT([#"Date planif. enreg."], [#"HrePlanif. FinCharg."], true)),
     V3 = Table.AddColumn(V2, "PlanEnd", each
             if [PlanEnd0] = null or [PlanStart] = null then null
@@ -126,7 +132,7 @@ in
 
 
 def m_list(col, out, typ):
-    return (f'let\n    S = Camions_PQ,\n    V = List.Sort(List.Distinct(List.RemoveNulls(Table.Column(S, "{col}")))),\n'
+    return (f'let\n    S = Table.Buffer(Table.SelectColumns(Camions_PQ, {{"{col}"}})),\n    V = List.Sort(List.Distinct(List.RemoveNulls(Table.Column(S, "{col}")))),\n'
             f'    T = Table.FromList(V, Splitter.SplitByNothing(), {{"{out}"}}),\n'
             f'    R = Table.TransformColumnTypes(T, {{{{"{out}", {typ}}}}})\nin\n    R')
 
@@ -143,30 +149,50 @@ ZM19_PATH = r"P:\Distribution\LOG_MTX3\Répertoires_nominatifs\Galaad Poivey\Too
 # SAP "feuille de calcul" export: UTF-16 text, tab separated, report header lines before the column titles.
 M_ZM19 = r'''let
     Chemin = "%s",
-    Brut = Csv.Document(File.Contents(Chemin), [Delimiter = "#(tab)", Columns = 30, Encoding = 1200, QuoteStyle = QuoteStyle.None]),
+    Brut = Csv.Document(File.Contents(Chemin), [Delimiter = "#(tab)", Columns = 20, Encoding = 1200, QuoteStyle = QuoteStyle.None]),
     Txt = (v as any) as text => if v = null then "" else Text.Trim(Text.From(v)),
-    Lignes = List.Transform(Table.ToRows(Brut), (r) => List.Transform(r, Txt)),
-    PosEnt = List.PositionOf(List.Transform(Lignes, (r) => List.Contains(r, "Document") and List.Contains(r, "Exp")), true),
-    Ent = Lignes{PosEnt},
-    iUM = List.PositionOf(Ent, "Uté stckage"),
-    iTyp = List.PositionOf(Ent, "Typ Pal"),
-    iDoc = List.PositionOf(Ent, "Document"),
-    iExp = List.PositionOf(Ent, "Exp"),
-    iDat = List.PositionOf(Ent, "Date"),
-    iNom = List.PositionOf(Ent, "Nom 1"),
-    Val = (r as list, i as number) as text => if i < 0 then "" else r{i},
-    Donnees = List.Skip(Lignes, PosEnt + 1),
-    Utiles = List.Select(Donnees, (r) => r{iDoc} <> "" and Text.Select(r{iDoc}, {"0".."9"}) = r{iDoc}),
-    Rows = List.Transform(Utiles, (r) => {Val(r, iUM), Val(r, iTyp), r{iDoc}, Val(r, iExp), Val(r, iDat), Val(r, iNom)}),
-    T = Table.FromRows(Rows, {"UM", "Code palette", "Livraison", "N° transport", "DateTxt", "Destinataire"}),
-    D = Table.AddColumn(T, "Date", each try #date(Number.From(Text.End([DateTxt], 4)),
+    Tete = List.Transform(Table.ToRows(Table.FirstN(Brut, 300)), (r) => List.Transform(r, Txt)),
+    PosEnt = List.PositionOf(List.Transform(Tete, (r) => List.Contains(r, "Document") and List.Contains(r, "Exp")), true),
+    Ent = Tete{PosEnt},
+    ColDe = (nom as text) as text => "Column" & Text.From(List.PositionOf(Ent, nom) + 1),
+    Sel = Table.SelectColumns(Table.Skip(Brut, PosEnt + 1),
+            {ColDe("Uté stckage"), ColDe("Typ Pal"), ColDe("Document"), ColDe("Exp"), ColDe("Date")}),
+    Ren = Table.RenameColumns(Sel, {{ColDe("Uté stckage"), "UM"}, {ColDe("Typ Pal"), "Code palette"},
+            {ColDe("Document"), "Livraison"}, {ColDe("Exp"), "N° transport"}, {ColDe("Date"), "DateTxt"}}),
+    Nettoye = Table.TransformColumns(Ren, {{"UM", Txt, type text}, {"Code palette", Txt, type text},
+            {"Livraison", Txt, type text}, {"N° transport", Txt, type text}, {"DateTxt", Txt, type text}}),
+    Utiles = Table.SelectRows(Nettoye, each [Livraison] <> "" and Text.Select([Livraison], {"0".."9"}) = [Livraison]),
+    D = Table.AddColumn(Utiles, "Date", each try #date(Number.From(Text.End([DateTxt], 4)),
             Number.From(Text.Middle([DateTxt], 3, 2)), Number.From(Text.Start([DateTxt], 2))) otherwise null, type nullable date),
-    S = Table.SelectColumns(D, {"UM", "Code palette", "Livraison", "N° transport", "Date", "Destinataire"}),
-    U = Table.Distinct(S, {"UM", "Livraison"}),
-    R = Table.TransformColumnTypes(U, {{"UM", type text}, {"Code palette", type text}, {"Livraison", type text},
-            {"N° transport", type text}, {"Destinataire", type text}})
+    S = Table.SelectColumns(D, {"UM", "Code palette", "Livraison", "N° transport", "Date"}),
+    U = Table.Distinct(S, {"UM", "Livraison"})
 in
-    R''' % ZM19_PATH
+    U''' % ZM19_PATH
+
+# loaded summary (small): ZM19 lines by code support, attached or not to a LIKP / VTTK truck
+M_ZM19_SYNTH = r'''let
+    TxtId = (v as any) as text =>
+        if v = null then "" else if v is number then Number.ToText(v, "0") else Text.Trim(Text.From(v)),
+    Z0 = Table.Buffer(ZM19_DATA),
+    Codes = Table.Buffer(Codes_Palettes),
+    Trs = Table.Buffer(Table.FromColumns({List.Distinct(List.Transform(Table.Column(VTTK_DATA, "Nº du transport"), TxtId))}, {"KTr"})),
+    Livs = Table.Buffer(Table.FromColumns({List.Distinct(List.Transform(Table.Column(LIKP_DATA, "Livraison"), TxtId))}, {"KLiv"})),
+    J1 = Table.Join(Z0, "N° transport", Trs, "KTr", JoinKind.LeftOuter),
+    J2 = Table.Join(J1, "Livraison", Livs, "KLiv", JoinKind.LeftOuter),
+    J3 = Table.Join(J2, "Code palette", Codes, "CodeTxt", JoinKind.LeftOuter),
+    A = Table.AddColumn(J3, "Rattachée", each if [KTr] <> null or [KLiv] <> null then "Oui" else "Non", type text),
+    B = Table.AddColumn(A, "Code connu", each if [CodeTxt] <> null then "Oui" else "Non", type text),
+    C = Table.AddColumn(B, "NbPal", each if [Pal] = null then 1 else [Pal], type number),
+    G = Table.Group(C, {"Code palette", "Code connu", "Rattachée"}, {
+            {"Nb UM", each Table.RowCount(_), Int64.Type},
+            {"Palettes", each List.Sum([NbPal]), type number},
+            {"Première date", each List.Min([Date]), type nullable date},
+            {"Dernière date", each List.Max([Date]), type nullable date}}),
+    R = Table.Sort(G, {{"Rattachée", Order.Descending}, {"Nb UM", Order.Descending}})
+in
+    R'''
+ZM19_SYNTH_COLS = ["Code palette", "Code connu", "Rattachée", "Nb UM", "Palettes", "Première date", "Dernière date"]
+
 
 # connection-only query: the editable table CodesPalettes (sheet Codes_Palettes)
 M_CODES = r'''let
@@ -180,7 +206,7 @@ M_CODES = r'''let
 in
     D'''
 
-ZM19_COLS = ["UM", "Code palette", "Livraison", "N° transport", "Date", "Destinataire"]
+ZM19_COLS = ["UM", "Code palette", "Livraison", "N° transport", "Date"]
 
 # Codes des supports (liste fournie par le site). 06991 : « Sans support » = 0 pour 2530/2550.
 CODES_PALETTES = [  # code, description, palettes, site / commentaire
@@ -298,7 +324,7 @@ def zm19(path) -> pd.DataFrame:
             dd = dt.datetime.strptime(val(r, "Date"), "%d.%m.%Y").date()
         except ValueError:
             dd = None
-        rows.append([um, val(r, "Typ Pal"), d, val(r, "Exp"), dd, val(r, "Nom 1")])
+        rows.append([um, val(r, "Typ Pal"), d, val(r, "Exp"), dd])
     return pd.DataFrame(rows, columns=ZM19_COLS)
 
 
@@ -385,6 +411,26 @@ def _pal(l, v):
     if b is None:
         return a
     return max(a, b)
+
+
+def zm19_synth(zm, likp, vttk):
+    codes = {c: n for c, _d, n, _s in CODES_PALETTES}
+    trs = {_id(x) for x in vttk["Nº du transport"]}
+    livs = {_id(x) for x in likp["Livraison"]}
+    g = {}
+    for r in zm.to_dict("records"):
+        k = (r["Code palette"], "Oui" if r["Code palette"] in codes else "Non",
+             "Oui" if (r["N° transport"] in trs or r["Livraison"] in livs) else "Non")
+        e = g.setdefault(k, [0, 0, None, None])
+        e[0] += 1
+        e[1] += codes.get(r["Code palette"], 1)
+        d = r["Date"]
+        if d is not None:
+            e[2] = d if e[2] is None else min(e[2], d)
+            e[3] = d if e[3] is None else max(e[3], d)
+    rows = [list(k) + v for k, v in g.items()]
+    rows.sort(key=lambda x: (x[2] != "Oui", -x[3]))
+    return pd.DataFrame(rows, columns=ZM19_SYNTH_COLS)
 
 
 def lists(cam: pd.DataFrame):
