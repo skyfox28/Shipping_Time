@@ -1032,6 +1032,29 @@ def charts_drawing_slicers(tmp):
 
 
 # ================================================================ DataMashup
+def opc_zip(entries, when=None):
+    """Zip laid out exactly like the one Excel (System.IO.Packaging) writes inside the DataMashup:
+    MS-DOS host, no file attributes, deflate, 'growth hint' padding extra field in local headers."""
+    import zlib
+    when = when or dt.datetime.now()
+    dtime = (when.hour << 11) | (when.minute << 5) | (when.second // 2)
+    ddate = ((when.year - 1980) << 9) | (when.month << 5) | when.day
+    extra = struct.pack("<HHHH", 0xA220, 24, 0xA028, 20) + bytes(20)
+    local, central = b"", b""
+    for name, data in entries:
+        nb = name.encode("ascii")
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        comp = co.compress(data) + co.flush()
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        off = len(local)
+        local += struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 2, 8, dtime, ddate, crc, len(comp), len(data),
+                             len(nb), len(extra)) + nb + extra + comp
+        central += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 45, 20, 2, 8, dtime, ddate, crc, len(comp),
+                               len(data), len(nb), 0, 0, 0, 0, 0, off) + nb
+    eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, len(entries), len(entries), len(central), len(local), 0)
+    return local + central + eocd
+
+
 def mashup(tmp, counts, now):
     p = tmp / "customXml" / "item4.xml"
     t = p.read_bytes().decode("utf-16")
@@ -1058,11 +1081,7 @@ def mashup(tmp, counts, now):
     for q, mm, *_ in allq:
         sec += f"\nshared {q} = {mm};\n"
     files["Formulas/Section1.m"] = sec.encode("utf-8")
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z2:
-        for f in ["Config/Package.xml", "[Content_Types].xml", "Formulas/Section1.m"]:
-            z2.writestr(f, files[f])
-    pkg = buf.getvalue()
+    pkg = opc_zip([(f, files[f]) for f in ["Config/Package.xml", "[Content_Types].xml", "Formulas/Section1.m"]])
 
     mv, ml = struct.unpack_from("<II", meta, 0)
     mx = meta[8:8 + ml].decode("utf-8")
