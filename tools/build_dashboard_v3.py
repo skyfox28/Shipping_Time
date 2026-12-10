@@ -149,7 +149,8 @@ def add_dxfs(sb, colors):
 # Excel creates itself). The calculation columns sit right of each table as
 # ordinary formulas pre-filled down to CAP rows. Formulas are written with
 # table-like references (Tbl[[#This Row],[Col]] / Tbl[Col]); resolve() turns
-# them into plain cell references / fixed ranges.
+# them into INDEX(col,ROW()) / whole-column references, which survive the
+# cells Excel inserts when a query table grows.
 CAP = {"TblCamions": 5000, "TblCreneaux": 40, "TblSemaines": 260, "TblCaristes": 150, "TblTransporteurs": 150}
 PSEUDO = {}   # table -> (sheet, {column: letter}, last row)
 
@@ -161,12 +162,12 @@ def resolve(formula, row):
     def this_(m):
         t, c = m.group(1), m.group(2)
         _sh, cols, _last = PSEUDO[t]
-        return f"${cols[c]}{row}"
+        return f"INDEX(${cols[c]}:${cols[c]},ROW())"
 
     def col_(m):
         t, c = m.group(1), m.group(2)
         sh, cols, last = PSEUDO[t]
-        return f"{sh}!${cols[c]}$2:${cols[c]}${last}"
+        return f"{sh}!${cols[c]}:${cols[c]}"
     f = THIS_RE.sub(this_, formula)
     return COL_RE.sub(col_, f)
 
@@ -185,70 +186,40 @@ def uid():
     return "{" + str(uuid.uuid4()).upper() + "}"
 
 
-def query_table_parts(tmp, sb, *, part, sheet, table_no, table_id, tname, qt_no, conn_id, qname, data, calc, styles,
-                      widths, tab, hstyle, cstyle):
-    """Worksheet with one query table at A1 (query columns only) + calculation columns on its right."""
+def query_table_parts(tmp, sb, *, part, sheet, tname, data, calc, styles, widths, tab, hstyle, cstyle, **_):
+    """Worksheet whose columns A.. receive the Power Query table (created in Excel by the installation
+    macro; shipped here as plain cached values) and, after one empty column, the calculation columns."""
     names, rows = data
-    allc = names + [n for n, _ in calc]
-    ncol, nrow, nd = len(allc), len(rows), len(names)
-    last = max(nrow + 1, 2)
+    nd = len(names)
     cap = CAP[tname] + 1
-    rng = f"A1:{col(nd)}{last}"
-    PSEUDO[tname] = (sheet, {n: col(j) for j, n in enumerate(allc, 1)}, cap)
+    cmap = {n: col(j) for j, n in enumerate(names, 1)}
+    cmap.update({n: col(nd + 1 + j) for j, (n, _f) in enumerate(calc, 1)})
+    PSEUDO[tname] = (sheet, cmap, cap)
     sh = Sheet()
-    for j, n in enumerate(allc, 1):
-        sh.set(f"{col(j)}1", n, hstyle if j <= nd else cstyle)
+    for n in names:
+        sh.set(f"{cmap[n]}1", n, hstyle)
+    for n, _f in calc:
+        sh.set(f"{cmap[n]}1", n, cstyle)
     for i, r in enumerate(rows, 2):
         for j, n in enumerate(names, 1):
             v = serial(r[j - 1])
             sh.set(f"{col(j)}{i}", v if v is not None else None, styles.get(n))
     for i in range(2, cap + 1):
-        for j, (n, f) in enumerate(calc, nd + 1):
-            sh.set(f"{col(j)}{i}", f'=IF($A{i}="","",{f})', styles.get(n))
-    cols = "".join(f'<col min="{j}" max="{j}" width="{widths.get(n, 14)}" customWidth="1"'
+        for n, f in calc:
+            sh.set(f"{cmap[n]}{i}", f'=IF(INDEX($A:$A,ROW())="","",{f})', styles.get(n))
+    allc = names + ["_sep"] + [n for n, _ in calc]
+    cols = "".join(f'<col min="{j}" max="{j}" width="{2 if n == "_sep" else widths.get(n, 14)}" customWidth="1"'
                    + (f' style="{styles[n]}"' if n in styles else "") + "/>" for j, n in enumerate(allc, 1))
     sv = ('<sheetView zoomScale="90" zoomScaleNormal="90" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" '
           'activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView>')
     xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-           f'<worksheet {WS_NS}><sheetPr><tabColor rgb="{tab}"/></sheetPr><dimension ref="A1:{col(ncol)}{cap}"/>'
+           f'<worksheet {WS_NS}><sheetPr><tabColor rgb="{tab}"/></sheetPr><dimension ref="A1:{col(len(allc))}{cap}"/>'
            f'<sheetViews>{sv}</sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols>'
            f'<sheetData>{sh.rows_xml()}</sheetData>'
            '<pageMargins left="0.3" right="0.3" top="0.4" bottom="0.4" header="0.2" footer="0.2"/>'
-           '<pageSetup paperSize="9" orientation="landscape" fitToHeight="0"/>'
-           '<tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>')
+           '<pageSetup paperSize="9" orientation="landscape" fitToHeight="0"/></worksheet>')
     (tmp / "xl" / "worksheets" / part).write_text(xml, encoding="utf-8")
-    (tmp / "xl" / "worksheets" / "_rels" / f"{part}.rels").write_text(
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/'
-        'package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
-        f'relationships/table" Target="../tables/table{table_no}.xml"/></Relationships>', encoding="utf-8")
-
-    tu = uid()
-    tcols = "".join(f'<tableColumn id="{j}" xr3:uid="{uid()}" uniqueName="{j}" name="{escape(n)}" '
-                    f'queryTableFieldId="{j}"/>' for j, n in enumerate(names, 1))
-    (tmp / "xl" / "tables" / f"table{table_no}.xml").write_text(
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/'
-        'spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
-        'mc:Ignorable="xr xr3" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" '
-        'xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3" '
-        f'id="{table_id}" xr:uid="{tu}" name="{tname}" displayName="{tname}" ref="{rng}" tableType="queryTable" '
-        f'totalsRowShown="0"><autoFilter ref="{rng}" xr:uid="{tu}"/><tableColumns count="{nd}">{tcols}'
-        '</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" '
-        'showRowStripes="1" showColumnStripes="0"/></table>', encoding="utf-8")
-    (tmp / "xl" / "tables" / "_rels" / f"table{table_no}.xml.rels").write_text(
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/'
-        'package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
-        f'relationships/queryTable" Target="../queryTables/queryTable{qt_no}.xml"/></Relationships>', encoding="utf-8")
-    fields = "".join(f'<queryTableField id="{j}" name="{escape(n)}" tableColumnId="{j}"/>' for j, n in enumerate(names, 1))
-    (tmp / "xl" / "queryTables" / f"queryTable{qt_no}.xml").write_text(
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<queryTable xmlns="http://schemas.openxmlformats.org/'
-        'spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
-        'mc:Ignorable="xr16" xmlns:xr16="http://schemas.microsoft.com/office/spreadsheetml/2017/revision16" '
-        f'name="DonnéesExternes_{conn_id}" connectionId="{conn_id}" xr16:uid="{uid()}" autoFormatId="16" '
-        'applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" '
-        f'applyAlignmentFormats="0" applyWidthHeightFormats="0"><queryTableRefresh nextId="{nd + 1}">'
-        f'<queryTableFields count="{nd}">{fields}</queryTableFields></queryTableRefresh></queryTable>',
-        encoding="utf-8")
-    return rng
+    return f"A1:{col(nd)}{max(len(rows) + 1, 2)}"
 
 
 # ================================================================ sheets
@@ -429,6 +400,14 @@ def params_sheet(tmp, sb):
 
 GUIDE = [
     ("Shipping Loading — mode d'emploi", "t"),
+    ("0. Installation (une seule fois)", "h"),
+    ("Les requêtes Power Query de calcul (Camions_PQ et 4 listes) et les segments du Dashboard sont créés par Excel "
+     "lui-même grâce à une petite macro fournie à côté du classeur (fichier Installation_requetes.txt).", ""),
+    ("1) Ouvrez le classeur, cliquez sur « Activer le contenu ».  2) Alt+F11 → menu Insertion → Module.  "
+     "3) Collez tout le texte du fichier Installation_requetes.txt.  4) Touche F5.  5) Une fois le message "
+     "« Installation terminée » affiché, enregistrez (Ctrl+S) et répondez OUI pour garder le format .xlsx sans macro.", ""),
+    ("Tant que l'installation n'est pas faite, le tableau de bord affiche les chiffres déjà calculés, mais sans "
+     "segments et sans mise à jour de l'onglet Camions.", ""),
     ("1. Mettre à jour les données", "h"),
     ("Déposez les exports SAP à jour (mêmes noms de fichiers) dans les dossiers LIKP et VTTK de Shipping_Loading, "
      "puis ouvrez ce classeur : les requêtes s'actualisent automatiquement à l'ouverture. "
@@ -530,7 +509,7 @@ def calc_sheet(tmp, sb):
         ("K_NTr", "Transporteurs actifs", 'COUNTIFS(TblTransporteurs[Camions],">0")'),
         ("K_NL", "Lignes LIKP", "ROWS(LIKP_DATA[Livraison])"),
         ("K_NV", "Lignes VTTK", "ROWS(VTTK_DATA[Nº du transport])"),
-        ("K_NCam", "Camions (toutes données)", f"COUNTA({C('Clé')})"),
+        ("K_NCam", "Camions (toutes données)", f"COUNTA({C('Clé')})-1"),
         ("K_LastW", "Dernière semaine (lundi)", f'_xlfn.MAXIFS({C("Lundi")},{C("Visible")},1,{C("Fin réelle")},">0")'),
         ("K_W", "Dernière semaine (libellé)", 'IFERROR(INDEX(TblSemaines[Semaine],MATCH(K_LastW,TblSemaines[Lundi],0)),"—")'),
         ("K_WResp", "Respect dernière semaine", 'IFERROR(INDEX(TblSemaines[% respect],MATCH(K_LastW,TblSemaines[Lundi],0)),"")'),
@@ -695,6 +674,8 @@ def dashboard(tmp, sb, dx):
              '&K_NTr&" transporteurs   ·   "&K_NCar&" caristes"&IF(K_Excl>0,"   ·   "&K_Excl&" exclus","")',
              S["filter2"], first_style=S["filter"])
 
+    sh.block("B8:Y10", "Zone des segments (Semaine, Date, Créneau, Transporteur, Cariste) — ils sont créés par la macro "
+                       "d'installation, à lancer une seule fois : voir l'onglet Mode_emploi, étape 0.", S["note"])
     cards_cols = [("B", "E"), ("G", "J"), ("L", "O"), ("Q", "T"), ("V", "Y")]
 
     def card(i, rows, label, value, fmt, sub, accent=BLUE, size=22, cf=None):
@@ -890,10 +871,7 @@ def dashboard(tmp, sb, dx):
     tail = ('<pageMargins left="0.25" right="0.25" top="0.3" bottom="0.3" header="0.2" footer="0.2"/>'
             '<pageSetup paperSize="9" orientation="portrait" fitToHeight="0"/>'
             '<rowBreaks count="1" manualBreakCount="1"><brk id="55" max="16383" man="1"/></rowBreaks>'
-            '<drawing r:id="rId1"/><extLst><ext uri="{3A4CF648-6AED-40f4-86FF-DC5316D8AED3}" '
-            'xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"><x14:slicerList '
-            'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:slicer r:id="rId2"/>'
-            '</x14:slicerList></ext></extLst>')
+            '<drawing r:id="rId1"/>')
     xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
            f'<worksheet {WS_NS}><sheetPr><tabColor rgb="FF338CED"/><pageSetUpPr fitToPage="1"/></sheetPr>'
            f'<dimension ref="A1:Z{last_row}"/><sheetViews>{sv}</sheetViews>'
@@ -903,8 +881,7 @@ def dashboard(tmp, sb, dx):
     (tmp / "xl" / "worksheets" / "sheet1.xml").write_text(xml, encoding="utf-8")
     (tmp / "xl" / "worksheets" / "_rels" / "sheet1.xml.rels").write_text(
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/'
-        'package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2007/relationships/'
-        'slicer" Target="../slicers/slicer1.xml"/><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+        'package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
         'officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>', encoding="utf-8")
     return last_row
 
@@ -971,21 +948,6 @@ def charts_drawing_slicers(tmp):
                 f'<xdr:row>{r1}</xdr:row><xdr:rowOff>38100</xdr:rowOff></xdr:from><xdr:to><xdr:col>{c2}</xdr:col>'
                 f'<xdr:colOff>0</xdr:colOff><xdr:row>{r2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>{inner}'
                 '<xdr:clientData/></xdr:twoCellAnchor>')
-    for i, (name, _c, _cap, _n, ((c1, r1), (c2, r2))) in enumerate(SLICERS):
-        inner = ('<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
-                 '<mc:Choice xmlns:sle15="http://schemas.microsoft.com/office/drawing/2012/slicer" Requires="sle15">'
-                 f'<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{2 + i}" name="{escape(name)}"/>'
-                 '<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
-                 '</xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer">'
-                 '<sle:slicer xmlns:sle="http://schemas.microsoft.com/office/drawing/2010/slicer" '
-                 f'name="{escape(name)}"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice>'
-                 '<mc:Fallback><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="0" name=""/><xdr:cNvSpPr>'
-                 '<a:spLocks noTextEdit="1"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/>'
-                 '<a:ext cx="1800000" cy="1400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
-                 '</xdr:spPr><xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="fr-FR" sz="1100"/>'
-                 '<a:t>Segment (Excel 2013 ou plus récent)</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback>'
-                 '</mc:AlternateContent>')
-        anchors.append(anchor(c1, r1, c2, r2, inner, 45720 if c1 > 1 else 0).replace('<xdr:rowOff>38100', '<xdr:rowOff>0'))
     ct_add = []
     for i, (xml, (c1, r1), (c2, r2)) in enumerate(charts, 1):
         (cdir / f"chart{i}.xml").write_text(xml, encoding="utf-8")
@@ -1007,28 +969,7 @@ def charts_drawing_slicers(tmp):
         'drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
         + "".join(anchors) + "</xdr:wsDr>", encoding="utf-8")
 
-    # slicers + caches
-    (tmp / "xl" / "slicers").mkdir(parents=True, exist_ok=True)
-    (tmp / "xl" / "slicerCaches").mkdir(parents=True, exist_ok=True)
-    sl = []
-    colid = {n: i for i, n in enumerate(PQ.CAMIONS_COLS, 1)}
-    for i, (name, column, cap, ncols, _a) in enumerate(SLICERS, 1):
-        cache = "Segment_" + re.sub(r"\W", "_", name.replace("é", "e"))
-        sl.append(f'<slicer name="{escape(name)}" cache="{cache}" caption="{escape(cap)}" columnCount="{ncols}" '
-                  'style="SlicerStyleDark1" rowHeight="225425"/>')
-        (tmp / "xl" / "slicerCaches" / f"slicerCache{i}.xml").write_text(
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<slicerCacheDefinition xmlns="http://schemas.'
-            'microsoft.com/office/spreadsheetml/2009/9/main" xmlns:mc="http://schemas.openxmlformats.org/markup-'
-            'compatibility/2006" mc:Ignorable="x" xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-            f'name="{cache}" sourceName="{escape(column)}"><extLst><x:ext uri="{{2F2917AC-EB37-4324-AD4E-5DD8C200BD13}}" '
-            'xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"><x15:tableSlicerCache '
-            f'tableId="10" column="{colid[column]}"/></x:ext></extLst></slicerCacheDefinition>', encoding="utf-8")
-    (tmp / "xl" / "slicers" / "slicer1.xml").write_text(
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<slicers xmlns="http://schemas.microsoft.com/office/'
-        'spreadsheetml/2009/9/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
-        'mc:Ignorable="x" xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' + "".join(sl)
-        + "</slicers>", encoding="utf-8")
-    return ct_add, [f"Segment_{re.sub(r'[^A-Za-z_]', '_', n.replace('é', 'e'))}" for n, *_ in SLICERS]
+    return ct_add, []
 
 
 # ================================================================ DataMashup
@@ -1115,6 +1056,139 @@ def mashup(tmp, counts, now):
     p.write_bytes(("﻿" + t.lstrip("﻿")).encode("utf-16-le"))
 
 
+# ================================================================ installation macro
+def vba_str(text):
+    """VBA function body building a string line by line."""
+    out = []
+    for line in text.split("\n"):
+        out.append('    s = s & "' + line.replace('"', '""') + '" & vbLf')
+    return "\n".join(out)
+
+
+def vba_installer():
+    queries = [("Camions_PQ", PQ.M_CAMIONS, "Camions", CAM, len(PQ.CAMIONS_COLS)),
+               ("Liste_Creneaux", PQ.QUERIES["Liste_Creneaux"][0], "CreneauStats", "TblCreneaux", 1),
+               ("Liste_Semaines", PQ.QUERIES["Liste_Semaines"][0], "SemaineStats", "TblSemaines", 2),
+               ("Liste_Caristes", PQ.QUERIES["Liste_Caristes"][0], "CaristeStats", "TblCaristes", 1),
+               ("Liste_Transporteurs", PQ.QUERIES["Liste_Transporteurs"][0], "TransporteurStats", "TblTransporteurs", 1)]
+    for _q, m, *_ in queries:
+        m.encode("cp1252")   # the VBA editor works in the Windows code page
+    seg = []
+    for name, column, cap, ncols, ((c1, r1), (c2, r2)) in SLICERS:
+        seg.append(f'    Segment lo, d, "{column}", "{cap}", "{col(c1 + 1)}{r1 + 1}", "{col(c2)}{r2}", {ncols}')
+    body = [
+        "' ===========================================================================",
+        "' Shipping Loading - installation des requêtes Power Query (à lancer une fois)",
+        "' Alt+F11 > Insertion > Module > coller ce texte > F5 (ou Exécuter > Exécuter Sub)",
+        "' ===========================================================================",
+        "Option Explicit",
+        "",
+        "Sub InstallerRequetes()",
+        "    Dim wb As Workbook, ws As Worksheet, lo As ListObject, calc As Long",
+        "    Set wb = ThisWorkbook",
+        "    calc = Application.Calculation",
+        "    Application.ScreenUpdating = False",
+        "    Application.Calculation = xlCalculationManual",
+        "    On Error GoTo Erreur",
+        "    wb.Queries.FastCombine = True   ' combine LIKP et VTTK sans demande de confidentialité",
+    ]
+    for q, _m, *_ in queries:
+        body.append(f'    AjouterRequete "{q}", M_{q}()')
+    for q, _m, sheet, tname, n in queries:
+        body.append(f'    ChargerTable "{q}", "{sheet}", "{tname}", {n}')
+    body += [
+        "    AjouterSegments",
+        "    For Each ws In wb.Worksheets",
+        "        For Each lo In ws.ListObjects",
+        "            If lo.SourceType = xlSrcQuery Then lo.QueryTable.RefreshOnFileOpen = True",
+        "        Next lo",
+        "    Next ws",
+        "    Application.Calculation = calc",
+        "    Application.CalculateFull",
+        "    Application.ScreenUpdating = True",
+        "    wb.Worksheets(\"Dashboard\").Activate",
+        "    MsgBox \"Installation terminée.\" & vbLf & vbLf & \"Enregistrez le classeur (Ctrl+S) et répondez OUI pour \" & _",
+        "        \"l'enregistrer sans macro : les requêtes restent, la macro n'est plus utile.\", vbInformation",
+        "    Exit Sub",
+        "Erreur:",
+        "    Application.Calculation = calc",
+        "    Application.ScreenUpdating = True",
+        "    MsgBox \"Erreur pendant l'installation : \" & Err.Description, vbExclamation",
+        "End Sub",
+        "",
+        "Private Sub AjouterRequete(nom As String, formule As String)",
+        "    Dim ws As Worksheet, lo As ListObject",
+        "    For Each ws In ThisWorkbook.Worksheets",
+        "        For Each lo In ws.ListObjects",
+        "            If lo.Name = nom Then lo.Delete",
+        "        Next lo",
+        "    Next ws",
+        "    On Error Resume Next",
+        "    ThisWorkbook.Queries(nom).Delete",
+        "    ThisWorkbook.Connections(\"Requête - \" & nom).Delete",
+        "    On Error GoTo 0",
+        "    ThisWorkbook.Queries.Add Name:=nom, Formula:=formule",
+        "End Sub",
+        "",
+        "Private Sub ChargerTable(q As String, feuille As String, nomTable As String, nbCol As Long)",
+        "    Dim ws As Worksheet, lo As ListObject",
+        "    Set ws = ThisWorkbook.Worksheets(feuille)",
+        "    Do While ws.ListObjects.Count > 0",
+        "        ws.ListObjects(1).Delete",
+        "    Loop",
+        "    ws.Range(ws.Cells(1, 1), ws.Cells(ws.Rows.Count, nbCol)).ClearContents",
+        "    Set lo = ws.ListObjects.Add(SourceType:=0, Source:=\"OLEDB;Provider=Microsoft.Mashup.OleDb.1;\" & _",
+        "        \"Data Source=$Workbook$;Location=\" & q & \";Extended Properties=\"\"\"\"\", Destination:=ws.Range(\"$A$1\"))",
+        "    With lo.QueryTable",
+        "        .CommandType = xlCmdSql",
+        "        .CommandText = Array(\"SELECT * FROM [\" & q & \"]\")",
+        "        .RowNumbers = False",
+        "        .FillAdjacentFormulas = False",
+        "        .PreserveFormatting = True",
+        "        .RefreshOnFileOpen = True",
+        "        .BackgroundQuery = False",
+        "        On Error Resume Next",
+        "        .RefreshStyle = xlOverwriteCells",
+        "        On Error GoTo 0",
+        "        .SavePassword = False",
+        "        .SaveData = True",
+        "        .AdjustColumnWidth = False",
+        "        .RefreshPeriod = 0",
+        "        .PreserveColumnInfo = True",
+        "        .Refresh BackgroundQuery:=False",
+        "    End With",
+        "    lo.Name = nomTable",
+        "    lo.TableStyle = \"TableStyleMedium2\"",
+        "End Sub",
+        "",
+        "Private Sub AjouterSegments()",
+        "    Dim i As Long, lo As ListObject, d As Worksheet",
+        "    For i = ThisWorkbook.SlicerCaches.Count To 1 Step -1",
+        "        ThisWorkbook.SlicerCaches(i).Delete",
+        "    Next i",
+        f"    Set lo = ThisWorkbook.Worksheets(\"Camions\").ListObjects(\"{CAM}\")",
+        "    Set d = ThisWorkbook.Worksheets(\"Dashboard\")",
+    ] + seg + [
+        "End Sub",
+        "",
+        "Private Sub Segment(lo As ListObject, d As Worksheet, champ As String, titre As String, c1 As String, " 
+        "c2 As String, nbCol As Long)",
+        "    Dim sc As SlicerCache, sl As Slicer, r1 As Range, r2 As Range",
+        "    Set r1 = d.Range(c1)",
+        "    Set r2 = d.Range(c2)",
+        "    Set sc = ThisWorkbook.SlicerCaches.Add2(lo, champ)",
+        "    Set sl = sc.Slicers.Add(d, , , titre, r1.Top, r1.Left + 3, r2.Left + r2.Width - r1.Left - 6, " 
+        "r2.Top + r2.Height - r1.Top)",
+        "    sl.Style = \"SlicerStyleDark1\"",
+        "    sl.NumberOfColumns = nbCol",
+        "End Sub",
+    ]
+    for q, m, *_ in queries:
+        body += ["", f"Private Function M_{q}() As String", "    Dim s As String", vba_str(m), f"    M_{q} = s",
+                 "End Function"]
+    return "\r\n".join(body) + "\r\n"
+
+
 # ================================================================ main
 def main(src, dst):
     work = Path(tempfile.mkdtemp())
@@ -1170,18 +1244,7 @@ def main(src, dst):
         f = ws / pp
         f.write_text(resolve_sheet_xml(f.read_text(encoding="utf-8")), encoding="utf-8")
 
-    # --- connections
-    p = tmp / "xl" / "connections.xml"
-    x = p.read_text(encoding="utf-8")
-    x = x.replace('saveData="1">', 'saveData="1" refreshOnLoad="1">')
-    for cid, q in [(3, "Camions_PQ"), (4, "Liste_Creneaux"), (5, "Liste_Semaines"), (6, "Liste_Caristes"),
-                   (7, "Liste_Transporteurs")]:
-        x = x.replace("</connections>", f'<connection id="{cid}" keepAlive="1" name="Requête - {q}" description='
-                      f'"Connexion à la requête « {q} » dans le classeur." type="5" refreshedVersion="8" background="1" '
-                      'saveData="1" refreshOnLoad="1"><dbPr connection="Provider=Microsoft.Mashup.OleDb.1;Data Source='
-                      f'$Workbook$;Location={q};Extended Properties=&quot;&quot;" command="SELECT * FROM [{q}]"/>'
-                      "</connection></connections>")
-    p.write_text(x, encoding="utf-8")
+    # connections.xml and the DataMashup (customXml/item4.xml) are kept exactly as Excel wrote them
 
     # --- workbook.xml
     old = (tmp / "xl" / "workbook.xml").read_text(encoding="utf-8")
@@ -1193,20 +1256,9 @@ def main(src, dst):
         (f'_xlnm.Print_Area" localSheetId="{IDX["Dashboard"]}', f"Dashboard!$A$1:$Z${last_row}"),
         (f'DonnéesExternes_1" localSheetId="{IDX["LIKP_DATA"]}" hidden="1', likp_ref),
         (f'DonnéesExternes_2" localSheetId="{IDX["VTTK_DATA"]}" hidden="1', vttk_ref),
-        (f'DonnéesExternes_3" localSheetId="{IDX["Camions"]}" hidden="1', f"Camions!${rng['Camions'].replace(':', ':$').replace('A1', 'A$1')}"),
     ]
-    for cid, sname in [(4, "CreneauStats"), (5, "SemaineStats"), (6, "CaristeStats"), (7, "TransporteurStats")]:
-        a, b = rng[sname].split(":")
-        mb = re.match(r"([A-Z]+)(\d+)", b)
-        names.append((f'DonnéesExternes_{cid}" localSheetId="{IDX[sname]}" hidden="1',
-                      f"{sname}!$A$1:${mb.group(1)}${mb.group(2)}"))
-    a, b = rng["Camions"].split(":")
-    mb = re.match(r"([A-Z]+)(\d+)", b)
-    names[3] = (names[3][0], f"Camions!$A$1:${mb.group(1)}${mb.group(2)}")
     for k_, v in sorted({**pnames, **knames}.items()):
         names.append((k_, v))
-    for s in seg_names:
-        names.append((s, "#N/A"))
     names.sort(key=lambda kv: kv[0].split('"')[0].lower())
     dn = "".join(f'<definedName name="{a}">{escape(b)}</definedName>' for a, b in names)
     nsl = len(SLICERS)
@@ -1217,18 +1269,12 @@ def main(src, dst):
           '<fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="30527"/><workbookPr defaultThemeVersion="166925"/>'
           '<bookViews><workbookView xWindow="-120" yWindow="-120" windowWidth="29040" windowHeight="15720" activeTab="0"/>'
           f'</bookViews><sheets>{sheets}</sheets><definedNames>{dn}</definedNames>'
-          '<calcPr calcId="191029" fullCalcOnLoad="1"/><extLst><ext uri="{46BE6895-7355-4a93-B00E-2C351335B9C9}" '
-          'xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"><x15:slicerCaches '
-          'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">'
-          + "".join(f'<x14:slicerCache r:id="rIdS{i}"/>' for i in range(1, nsl + 1))
-          + "</x15:slicerCaches></ext></extLst></workbook>")
+          '<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>')
     (tmp / "xl" / "workbook.xml").write_text(wb, encoding="utf-8")
 
     R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
     rels = [f'<Relationship Id="rId{i + 1}" Type="{R}worksheet" Target="worksheets/{pp}"/>'
             for i, (_n, pp, _s) in enumerate(SHEETS)]
-    rels += [f'<Relationship Id="rIdS{i}" Type="http://schemas.microsoft.com/office/2007/relationships/slicerCache" '
-             f'Target="slicerCaches/slicerCache{i}.xml"/>' for i in range(1, nsl + 1)]
     rels += [f'<Relationship Id="rIdT" Type="{R}theme" Target="theme/theme1.xml"/>',
              f'<Relationship Id="rIdY" Type="{R}styles" Target="styles.xml"/>',
              f'<Relationship Id="rIdSS" Type="{R}sharedStrings" Target="sharedStrings.xml"/>',
@@ -1242,11 +1288,9 @@ def main(src, dst):
     W = "application/vnd.openxmlformats-officedocument."
     ov = [("/xl/workbook.xml", W + "spreadsheetml.sheet.main+xml")]
     ov += [(f"/xl/worksheets/{pp}", W + "spreadsheetml.worksheet+xml") for _n, pp, _s in SHEETS]
-    ov += [(f"/xl/tables/table{n}.xml", W + "spreadsheetml.table+xml") for n in (1, 2, 5, 10, 11, 12, 13, 14)]
-    ov += [(f"/xl/queryTables/queryTable{n}.xml", W + "spreadsheetml.queryTable+xml") for n in range(1, 8)]
-    ov += [(f"/xl/slicerCaches/slicerCache{i}.xml", "application/vnd.ms-excel.slicerCache+xml") for i in range(1, nsl + 1)]
-    ov += [("/xl/slicers/slicer1.xml", "application/vnd.ms-excel.slicer+xml"),
-           ("/xl/drawings/drawing1.xml", W + "drawing+xml"),
+    ov += [(f"/xl/tables/table{n}.xml", W + "spreadsheetml.table+xml") for n in (1, 2, 5)]
+    ov += [(f"/xl/queryTables/queryTable{n}.xml", W + "spreadsheetml.queryTable+xml") for n in (1, 2)]
+    ov += [("/xl/drawings/drawing1.xml", W + "drawing+xml"),
            ("/xl/theme/theme1.xml", W + "theme+xml"), ("/xl/styles.xml", W + "spreadsheetml.styles+xml"),
            ("/xl/sharedStrings.xml", W + "spreadsheetml.sharedStrings+xml"),
            ("/xl/connections.xml", W + "spreadsheetml.connections+xml"),
@@ -1280,8 +1324,8 @@ def main(src, dst):
         q = ws / pp
         q.write_text(q.read_text(encoding="utf-8").replace(' tabSelected="1"', ""), encoding="utf-8")
 
-    counts = {"Camions_PQ": len(cam), **{k: len(v) for k, v in lists.items()}}
-    mashup(tmp, counts, dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"))
+    vba = vba_installer()
+    Path(dst).with_name("Installation_requetes.txt").write_text(vba, encoding="utf-8")
 
     files = [f for f in tmp.rglob("*") if f.is_file()]
     files.sort(key=lambda f: (f.name != "[Content_Types].xml", str(f)))

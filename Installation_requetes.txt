@@ -1,0 +1,256 @@
+' ===========================================================================
+' Shipping Loading - installation des requêtes Power Query (à lancer une fois)
+' Alt+F11 > Insertion > Module > coller ce texte > F5 (ou Exécuter > Exécuter Sub)
+' ===========================================================================
+Option Explicit
+
+Sub InstallerRequetes()
+    Dim wb As Workbook, ws As Worksheet, lo As ListObject, calc As Long
+    Set wb = ThisWorkbook
+    calc = Application.Calculation
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
+    On Error GoTo Erreur
+    wb.Queries.FastCombine = True   ' combine LIKP et VTTK sans demande de confidentialité
+    AjouterRequete "Camions_PQ", M_Camions_PQ()
+    AjouterRequete "Liste_Creneaux", M_Liste_Creneaux()
+    AjouterRequete "Liste_Semaines", M_Liste_Semaines()
+    AjouterRequete "Liste_Caristes", M_Liste_Caristes()
+    AjouterRequete "Liste_Transporteurs", M_Liste_Transporteurs()
+    ChargerTable "Camions_PQ", "Camions", "TblCamions", 19
+    ChargerTable "Liste_Creneaux", "CreneauStats", "TblCreneaux", 1
+    ChargerTable "Liste_Semaines", "SemaineStats", "TblSemaines", 2
+    ChargerTable "Liste_Caristes", "CaristeStats", "TblCaristes", 1
+    ChargerTable "Liste_Transporteurs", "TransporteurStats", "TblTransporteurs", 1
+    AjouterSegments
+    For Each ws In wb.Worksheets
+        For Each lo In ws.ListObjects
+            If lo.SourceType = xlSrcQuery Then lo.QueryTable.RefreshOnFileOpen = True
+        Next lo
+    Next ws
+    Application.Calculation = calc
+    Application.CalculateFull
+    Application.ScreenUpdating = True
+    wb.Worksheets("Dashboard").Activate
+    MsgBox "Installation terminée." & vbLf & vbLf & "Enregistrez le classeur (Ctrl+S) et répondez OUI pour " & _
+        "l'enregistrer sans macro : les requêtes restent, la macro n'est plus utile.", vbInformation
+    Exit Sub
+Erreur:
+    Application.Calculation = calc
+    Application.ScreenUpdating = True
+    MsgBox "Erreur pendant l'installation : " & Err.Description, vbExclamation
+End Sub
+
+Private Sub AjouterRequete(nom As String, formule As String)
+    Dim ws As Worksheet, lo As ListObject
+    For Each ws In ThisWorkbook.Worksheets
+        For Each lo In ws.ListObjects
+            If lo.Name = nom Then lo.Delete
+        Next lo
+    Next ws
+    On Error Resume Next
+    ThisWorkbook.Queries(nom).Delete
+    ThisWorkbook.Connections("Requête - " & nom).Delete
+    On Error GoTo 0
+    ThisWorkbook.Queries.Add Name:=nom, Formula:=formule
+End Sub
+
+Private Sub ChargerTable(q As String, feuille As String, nomTable As String, nbCol As Long)
+    Dim ws As Worksheet, lo As ListObject
+    Set ws = ThisWorkbook.Worksheets(feuille)
+    Do While ws.ListObjects.Count > 0
+        ws.ListObjects(1).Delete
+    Loop
+    ws.Range(ws.Cells(1, 1), ws.Cells(ws.Rows.Count, nbCol)).ClearContents
+    Set lo = ws.ListObjects.Add(SourceType:=0, Source:="OLEDB;Provider=Microsoft.Mashup.OleDb.1;" & _
+        "Data Source=$Workbook$;Location=" & q & ";Extended Properties=""""", Destination:=ws.Range("$A$1"))
+    With lo.QueryTable
+        .CommandType = xlCmdSql
+        .CommandText = Array("SELECT * FROM [" & q & "]")
+        .RowNumbers = False
+        .FillAdjacentFormulas = False
+        .PreserveFormatting = True
+        .RefreshOnFileOpen = True
+        .BackgroundQuery = False
+        On Error Resume Next
+        .RefreshStyle = xlOverwriteCells
+        On Error GoTo 0
+        .SavePassword = False
+        .SaveData = True
+        .AdjustColumnWidth = False
+        .RefreshPeriod = 0
+        .PreserveColumnInfo = True
+        .Refresh BackgroundQuery:=False
+    End With
+    lo.Name = nomTable
+    lo.TableStyle = "TableStyleMedium2"
+End Sub
+
+Private Sub AjouterSegments()
+    Dim i As Long, lo As ListObject, d As Worksheet
+    For i = ThisWorkbook.SlicerCaches.Count To 1 Step -1
+        ThisWorkbook.SlicerCaches(i).Delete
+    Next i
+    Set lo = ThisWorkbook.Worksheets("Camions").ListObjects("TblCamions")
+    Set d = ThisWorkbook.Worksheets("Dashboard")
+    Segment lo, d, "Semaine", "Semaine", "B6", "E12", 2
+    Segment lo, d, "Date", "Date", "F6", "I12", 2
+    Segment lo, d, "Créneau", "Créneau", "J6", "N12", 3
+    Segment lo, d, "Transporteur", "Transporteur / itinéraire", "O6", "T12", 3
+    Segment lo, d, "Cariste", "Cariste", "U6", "Y12", 2
+End Sub
+
+Private Sub Segment(lo As ListObject, d As Worksheet, champ As String, titre As String, c1 As String, c2 As String, nbCol As Long)
+    Dim sc As SlicerCache, sl As Slicer, r1 As Range, r2 As Range
+    Set r1 = d.Range(c1)
+    Set r2 = d.Range(c2)
+    Set sc = ThisWorkbook.SlicerCaches.Add2(lo, champ)
+    Set sl = sc.Slicers.Add(d, , , titre, r1.Top, r1.Left + 3, r2.Left + r2.Width - r1.Left - 6, r2.Top + r2.Height - r1.Top)
+    sl.Style = "SlicerStyleDark1"
+    sl.NumberOfColumns = nbCol
+End Sub
+
+Private Function M_Camions_PQ() As String
+    Dim s As String
+    s = s & "let" & vbLf
+    s = s & "    ToDT = (d as any, t as any, zeroIsNull as logical) as any =>" & vbLf
+    s = s & "        let" & vbLf
+    s = s & "            dd = try Date.From(d) otherwise null," & vbLf
+    s = s & "            tt = try Time.From(t) otherwise null" & vbLf
+    s = s & "        in" & vbLf
+    s = s & "            if dd = null or tt = null then null" & vbLf
+    s = s & "            else if zeroIsNull and tt = #time(0, 0, 0) then null" & vbLf
+    s = s & "            else dd & tt," & vbLf
+    s = s & "    Shift6 = (raw as any, prev as any) as any =>" & vbLf
+    s = s & "        if raw = null or prev = null then raw" & vbLf
+    s = s & "        else" & vbLf
+    s = s & "            let m = Duration.TotalMinutes(prev - raw)" & vbLf
+    s = s & "            in if m >= 330 and m <= 390 then raw + #duration(0, 6, 0, 0) else raw," & vbLf
+    s = s & "    Mode = (l as list) as any =>" & vbLf
+    s = s & "        let" & vbLf
+    s = s & "            v = List.RemoveNulls(l)," & vbLf
+    s = s & "            d = List.Distinct(v)," & vbLf
+    s = s & "            c = List.Transform(d, (x) => {x, List.Count(List.Select(v, (y) => y = x))})," & vbLf
+    s = s & "            s = List.Sort(c, (a, b) => if a{1} <> b{1} then Value.Compare(b{1}, a{1}) else Value.Compare(a{0}, b{0}))" & vbLf
+    s = s & "        in" & vbLf
+    s = s & "            if List.IsEmpty(s) then null else s{0}{0}," & vbLf
+    s = s & "    KeyOf = (itin as any, start as any) as text =>" & vbLf
+    s = s & "        Text.From(itin) & ""|"" & DateTime.ToText(start, ""yyyy-MM-dd HH:mm"")," & vbLf
+    s = s & "" & vbLf
+    s = s & "    // ---- LIKP : une ligne par livraison -> une ligne par camion" & vbLf
+    s = s & "    L1 = Table.AddColumn(LIKP_DATA, ""PlanStart"", each ToDT([Date de chargement], [Heure chargement], false))," & vbLf
+    s = s & "    L2 = Table.AddColumn(L1, ""SM"", each ToDT([Date réelle MS], [Heure sortie march.], true))," & vbLf
+    s = s & "    L3 = Table.SelectRows(L2, each [PlanStart] <> null and [Itinéraire] <> null)," & vbLf
+    s = s & "    L4 = Table.AddColumn(L3, ""Clé"", each KeyOf([Itinéraire], [PlanStart]), type text)," & vbLf
+    s = s & "    LG = Table.Group(L4, {""Clé""}, {" & vbLf
+    s = s & "        {""L_Transporteur"", each List.First([Itinéraire]), type text}," & vbLf
+    s = s & "        {""L_PlanStart"", each List.First([PlanStart]), type datetime}," & vbLf
+    s = s & "        {""Nb livraisons"", each Table.RowCount(_), Int64.Type}," & vbLf
+    s = s & "        {""Nb colis"", each List.Sum(List.RemoveNulls([Nombre de colis])), Int64.Type}," & vbLf
+    s = s & "        {""Sortie marchandise"", each List.Max(List.RemoveNulls([SM])), type nullable datetime}," & vbLf
+    s = s & "        {""Cariste"", each Mode([Modifié par]), type nullable text}})," & vbLf
+    s = s & "" & vbLf
+    s = s & "    // ---- VTTK : une ligne par bon de chargement -> une ligne par camion" & vbLf
+    s = s & "    V1 = Table.AddColumn(VTTK_DATA, ""PlanStart"", each ToDT([Date planif. enreg.], [HrePlanifDébutCharg.], false))," & vbLf
+    s = s & "    V2 = Table.AddColumn(V1, ""PlanEnd0"", each ToDT([Date planif. enreg.], [HrePlanif. FinCharg.], true))," & vbLf
+    s = s & "    V3 = Table.AddColumn(V2, ""PlanEnd"", each" & vbLf
+    s = s & "            if [PlanEnd0] = null or [PlanStart] = null then null" & vbLf
+    s = s & "            else if [PlanEnd0] < [PlanStart] then [PlanEnd0] + #duration(1, 0, 0, 0)" & vbLf
+    s = s & "            else [PlanEnd0])," & vbLf
+    s = s & "    V4 = Table.AddColumn(V3, ""Deb"", each ToDT([Début réel charg.], [HreRéelleDébutCharg.], true))," & vbLf
+    s = s & "    V5 = Table.AddColumn(V4, ""Fin0"", each ToDT([Début réel charg.], [HreRéelle fin charg.], true))," & vbLf
+    s = s & "    V6 = Table.AddColumn(V5, ""Fin"", each" & vbLf
+    s = s & "            if [Fin0] = null or [Deb] = null then [Fin0]" & vbLf
+    s = s & "            else if Duration.TotalMinutes([Deb] - [Fin0]) > 720 then [Fin0] + #duration(1, 0, 0, 0)" & vbLf
+    s = s & "            else [Fin0])," & vbLf
+    s = s & "    V7 = Table.AddColumn(V6, ""MO"", each Shift6(ToDT([DateRéelleMiseOeuvre], [H.RéelleMiseEnOeuvre], true), [Fin]))," & vbLf
+    s = s & "    V8 = Table.AddColumn(V7, ""TR"", each Shift6(ToDT([Début réel transport], [HreRéelleDébutTransp], true), [MO]))," & vbLf
+    s = s & "    V9 = Table.SelectRows(V8, each [PlanStart] <> null and [Itinéraire transport] <> null)," & vbLf
+    s = s & "    V10 = Table.AddColumn(V9, ""VClé"", each KeyOf([Itinéraire transport], [PlanStart]), type text)," & vbLf
+    s = s & "    VG = Table.Group(V10, {""VClé""}, {" & vbLf
+    s = s & "        {""V_Transporteur"", each List.First([Itinéraire transport]), type text}," & vbLf
+    s = s & "        {""V_PlanStart"", each List.First([PlanStart]), type datetime}," & vbLf
+    s = s & "        {""Nb bons VTTK"", each Table.RowCount(_), Int64.Type}," & vbLf
+    s = s & "        {""N° transports"", each Text.Combine(List.Transform(List.Sort(List.RemoveNulls([Nº du transport])), Text.From), "", ""), type text}," & vbLf
+    s = s & "        {""Fin prévue VTTK"", each List.Max(List.RemoveNulls([PlanEnd])), type nullable datetime}," & vbLf
+    s = s & "        {""Début réel"", each List.Min(List.RemoveNulls([Deb])), type nullable datetime}," & vbLf
+    s = s & "        {""Fin réelle"", each List.Max(List.RemoveNulls([Fin])), type nullable datetime}," & vbLf
+    s = s & "        {""Début transport"", each List.Max(List.RemoveNulls([TR])), type nullable datetime}})," & vbLf
+    s = s & "" & vbLf
+    s = s & "    // ---- rapprochement LIKP / VTTK" & vbLf
+    s = s & "    J = Table.Join(LG, ""Clé"", VG, ""VClé"", JoinKind.FullOuter)," & vbLf
+    s = s & "    C1 = Table.AddColumn(J, ""Key"", each if [Clé] <> null then [Clé] else [VClé], type text)," & vbLf
+    s = s & "    C2 = Table.AddColumn(C1, ""Transporteur"", each if [L_Transporteur] <> null then [L_Transporteur] else [V_Transporteur], type text)," & vbLf
+    s = s & "    C3 = Table.AddColumn(C2, ""Début prévu"", each if [L_PlanStart] <> null then [L_PlanStart] else [V_PlanStart], type datetime)," & vbLf
+    s = s & "    C4 = Table.AddColumn(C3, ""Date"", each Date.From([Début prévu]), type date)," & vbLf
+    s = s & "    C5a = Table.AddColumn(C4, ""Lundi"", each Date.StartOfWeek([Date], Day.Monday), type date)," & vbLf
+    s = s & "    C5 = Table.AddColumn(C5a, ""Semaine"", each" & vbLf
+    s = s & "            let th = Date.AddDays([Lundi], 3), w = Number.RoundDown((Date.DayOfYear(th) - 1) / 7) + 1" & vbLf
+    s = s & "            in Text.From(Date.Year(th)) & ""-S"" & Text.PadStart(Text.From(w), 2, ""0""), type text)," & vbLf
+    s = s & "    C6 = Table.AddColumn(C5, ""Heure créneau"", each Time.Hour([Début prévu]), Int64.Type)," & vbLf
+    s = s & "    C7 = Table.AddColumn(C6, ""Créneau"", each" & vbLf
+    s = s & "            Text.PadStart(Text.From(Time.Hour([Début prévu])), 2, ""0"") & ""h""" & vbLf
+    s = s & "            & Text.PadStart(Text.From(Time.Minute([Début prévu])), 2, ""0""), type text)," & vbLf
+    s = s & "    C8 = Table.AddColumn(C7, ""Source"", each" & vbLf
+    s = s & "            if [Clé] <> null and [VClé] <> null then ""LIKP + VTTK""" & vbLf
+    s = s & "            else if [Clé] <> null then ""LIKP seul"" else ""VTTK seul"", type text)," & vbLf
+    s = s & "    C9 = Table.TransformColumns(C8, {" & vbLf
+    s = s & "            {""Nb livraisons"", each if _ = null then 0 else _, Int64.Type}," & vbLf
+    s = s & "            {""Nb bons VTTK"", each if _ = null then 0 else _, Int64.Type}," & vbLf
+    s = s & "            {""Nb colis"", each if _ = null then 0 else _, Int64.Type}})," & vbLf
+    s = s & "    Sel = Table.SelectColumns(C9, {""Key"", ""Date"", ""Semaine"", ""Lundi"", ""Transporteur"", ""Créneau"", ""Heure créneau""," & vbLf
+    s = s & "            ""Début prévu"", ""Fin prévue VTTK"", ""Début réel"", ""Fin réelle"", ""Début transport"", ""Sortie marchandise""," & vbLf
+    s = s & "            ""Cariste"", ""Nb livraisons"", ""Nb bons VTTK"", ""Nb colis"", ""N° transports"", ""Source""})," & vbLf
+    s = s & "    Ren = Table.RenameColumns(Sel, {{""Key"", ""Clé""}})," & vbLf
+    s = s & "    Sorted = Table.Sort(Ren, {{""Début prévu"", Order.Ascending}, {""Transporteur"", Order.Ascending}})" & vbLf
+    s = s & "in" & vbLf
+    s = s & "    Sorted" & vbLf
+    M_Camions_PQ = s
+End Function
+
+Private Function M_Liste_Creneaux() As String
+    Dim s As String
+    s = s & "let" & vbLf
+    s = s & "    S = Camions_PQ," & vbLf
+    s = s & "    V = List.Sort(List.Distinct(List.RemoveNulls(S[Heure créneau])))," & vbLf
+    s = s & "    T = Table.FromList(V, Splitter.SplitByNothing(), {""Heure""})," & vbLf
+    s = s & "    R = Table.TransformColumnTypes(T, {{""Heure"", Int64.Type}})" & vbLf
+    s = s & "in" & vbLf
+    s = s & "    R" & vbLf
+    M_Liste_Creneaux = s
+End Function
+
+Private Function M_Liste_Semaines() As String
+    Dim s As String
+    s = s & "let" & vbLf
+    s = s & "    S = Table.SelectColumns(Camions_PQ, {""Semaine"", ""Lundi""})," & vbLf
+    s = s & "    D = Table.Distinct(S, {""Semaine""})," & vbLf
+    s = s & "    R = Table.Sort(D, {{""Lundi"", Order.Ascending}})" & vbLf
+    s = s & "in" & vbLf
+    s = s & "    R" & vbLf
+    M_Liste_Semaines = s
+End Function
+
+Private Function M_Liste_Caristes() As String
+    Dim s As String
+    s = s & "let" & vbLf
+    s = s & "    S = Camions_PQ," & vbLf
+    s = s & "    V = List.Sort(List.Distinct(List.RemoveNulls(S[Cariste])))," & vbLf
+    s = s & "    T = Table.FromList(V, Splitter.SplitByNothing(), {""Cariste""})," & vbLf
+    s = s & "    R = Table.TransformColumnTypes(T, {{""Cariste"", type text}})" & vbLf
+    s = s & "in" & vbLf
+    s = s & "    R" & vbLf
+    M_Liste_Caristes = s
+End Function
+
+Private Function M_Liste_Transporteurs() As String
+    Dim s As String
+    s = s & "let" & vbLf
+    s = s & "    S = Camions_PQ," & vbLf
+    s = s & "    V = List.Sort(List.Distinct(List.RemoveNulls(S[Transporteur])))," & vbLf
+    s = s & "    T = Table.FromList(V, Splitter.SplitByNothing(), {""Transporteur""})," & vbLf
+    s = s & "    R = Table.TransformColumnTypes(T, {{""Transporteur"", type text}})" & vbLf
+    s = s & "in" & vbLf
+    s = s & "    R" & vbLf
+    M_Liste_Transporteurs = s
+End Function
