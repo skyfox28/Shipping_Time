@@ -102,6 +102,9 @@ PARAMS = [  # name, label, value, unit, explanation, number format
      "Vert si ≤ objectif, orange jusqu'à +25 %, rouge au-delà. Sert aussi à classer un hors créneau en « chargement long ».", "0"),
     ("Param_ObjPct45", "Objectif % chargements rapides", 0.85, "%",
      "Vert si atteint, orange jusqu'à −15 pts, rouge en dessous.", "0%"),
+    ("Param_MinCamPal", "Minimum de camions pour la tendance palettes", 15, "camions",
+     "En dessous (ex. un seul jour filtré), « temps par palette » et « temps fixe » ne sont pas calculés : "
+     "trop peu de camions pour une tendance fiable.", "0"),
 ]
 
 
@@ -466,6 +469,8 @@ def codes_sheet(tmp, sb):
         'showColumnStripes="0"/></table>', encoding="utf-8")
 
 
+DETAIL_HR = 11   # header row of the detail sheets (slicers above, rows 5-9)
+DETAIL_SHEETS = ["Hors_créneau", "À_vérifier"]
 ACTIONS = [  # Statut données -> what to correct in SAP
     ("Sans bon VTTK", "Aucun bon de chargement VTTK pour cet itinéraire / horaire : créer ou corriger le bon (heure planifiée)."),
     ("Sans livraison LIKP", "Bon VTTK sans livraison LIKP au même horaire : vérifier la date / heure de chargement des livraisons."),
@@ -489,12 +494,16 @@ def detail_sheet(tmp, sb, *, part, title, intro, rank, n, cols, tab, count_formu
     sh.set("B3", count_formula, cnt)
     sh.set(f"{col(len(cols))}1", '=HYPERLINK("#Dashboard!A1","← Retour au Dashboard")',
            sb.xf(10, True, color="FF338CED", halign="right"))
-    sh.set("A4", "", None)
+    sh.set("B4", "Segments (Semaine, Date, Créneau, Transporteur, Cariste) — reliés à ceux du Dashboard ; les flèches "
+                 "des titres de colonnes permettent aussi de filtrer la liste.", sb.xf(9, italic=True, color="FF9CA3AF"))
+    for r in range(5, 10):
+        sh.heights[r] = 21
+    HR = DETAIL_HR
     for j, (hd, _f, _fmt, _w, _al) in enumerate(cols):
-        sh.set(f"{col(2 + j)}4", hd, h)
+        sh.set(f"{col(2 + j)}{HR}", hd, h)
     styles = {}
-    for r in range(5, 5 + n):
-        k = r - 4
+    for r in range(HR + 1, HR + 1 + n):
+        k = r - HR
         sh.set(f"A{r}", f'=IFERROR(LARGE({C(rank)},{k}),"")', sb.xf(8, color="FFFFFFFF"))
         if row_h:
             sh.heights[r] = row_h
@@ -508,28 +517,29 @@ def detail_sheet(tmp, sb, *, part, title, intro, rank, n, cols, tab, count_formu
     widths = {1: 3}
     widths.update({2 + j: w for j, (_h, _f, _fmt, w, _al) in enumerate(cols)})
     sh.heights[1] = 26
-    sh.heights[4] = 30
+    sh.heights[HR] = 30
     last = col(1 + len(cols))
     cf_xml = ""
     if cf:
         prio = 1
         for sqref_col, rules in cf:
             c_ = col(2 + sqref_col)
-            cf_xml += f'<conditionalFormatting sqref="{c_}5:{c_}{4 + n}">'
+            cf_xml += f'<conditionalFormatting sqref="{c_}{HR + 1}:{c_}{HR + n}">'
             for f, dxf in rules:
                 cf_xml += (f'<cfRule type="expression" dxfId="{dxf}" priority="{prio}" stopIfTrue="1">'
-                           f'<formula>{escape(f.replace("X", f"{c_}5"))}</formula></cfRule>')
+                           f'<formula>{escape(f.replace("X", f"{c_}{HR + 1}"))}</formula></cfRule>')
                 prio += 1
             cf_xml += "</conditionalFormatting>"
-    xml = V2.simple_sheet_xml(sh, tab, widths, freeze_row=False, gridlines=False,
+    xml = V2.simple_sheet_xml(sh, tab, widths, freeze_row=False, gridlines=False, autofilter=f"B{HR}:{last}{HR + n}",
                               extra_tail=cf_xml + '<pageMargins left="0.25" right="0.25" top="0.4" bottom="0.4" '
                               'header="0.2" footer="0.2"/><pageSetup paperSize="9" orientation="landscape" '
                               'fitToHeight="0"/>')
     xml = xml.replace(f'<tabColor rgb="{tab}"/></sheetPr>', f'<tabColor rgb="{tab}"/><pageSetUpPr fitToPage="1"/></sheetPr>', 1)
-    xml = xml.replace('workbookViewId="0">', 'workbookViewId="0"><pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" '
-                      'state="frozen"/><selection pane="bottomLeft" activeCell="B5" sqref="B5"/>', 1)
+    xml = xml.replace('workbookViewId="0">', f'workbookViewId="0"><pane ySplit="{HR}" topLeftCell="A{HR + 1}" '
+                      f'activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="B{HR + 1}" '
+                      f'sqref="B{HR + 1}"/>', 1)
     (tmp / "xl" / "worksheets" / part).write_text(xml, encoding="utf-8")
-    return f"$A$4:${last}${4 + n}"
+    return f"$B${HR}:${last}${HR + n}"
 
 
 def detail_sheets(tmp, sb, dx):
@@ -752,9 +762,14 @@ def calc_sheet(tmp, sb):
         ("K_PSy2", "Σ TC²", f'SUM({C("TC²")})'),
         ("K_PDx", "dénominateur x", 'K_PN*K_PSx2-K_PSx^2'),
         ("K_PDy", "dénominateur y", 'K_PN*K_PSy2-K_PSy^2'),
-        ("K_PPente", "Minutes par palette en plus (pente)", 'IF(OR(K_PN<3,K_PDx<=0),"",(K_PN*K_PSxy-K_PSx*K_PSy)/K_PDx)'),
-        ("K_PFixe", "Temps fixe par camion (ordonnée)", 'IF(K_PPente="","",(K_PSy-K_PPente*K_PSx)/K_PN)'),
+        ("K_PPenteB", "Pente brute (moindres carrés)", 'IF(OR(K_PN<3,K_PDx<=0),"",(K_PN*K_PSxy-K_PSx*K_PSy)/K_PDx)'),
+        ("K_PFixeB", "Ordonnée brute", 'IF(K_PPenteB="","",(K_PSy-K_PPenteB*K_PSx)/K_PN)'),
+        ("K_PAjust", "Tendance ajustée (ordonnée brute < 0)", 'IF(K_PFixeB="",0,IF(K_PFixeB<0,1,0))'),
+        ("K_PPente", "Minutes par palette en plus (pente)",
+         'IF(OR(K_PPenteB="",K_PN<Param_MinCamPal),"",IF(K_PAjust=1,K_PSxy/K_PSx2,K_PPenteB))'),
+        ("K_PFixe", "Temps fixe par camion (≥ 0)", 'IF(K_PPente="","",IF(K_PAjust=1,0,K_PFixeB))'),
         ("K_PR2", "R² palettes / temps", 'IF(OR(K_PPente="",K_PDy<=0),"",(K_PN*K_PSxy-K_PSx*K_PSy)^2/(K_PDx*K_PDy))'),
+        ("K_PXmax", "Palettes max (camions analysés)", f'_xlfn.MAXIFS({C("Palettes")},{C("Analyse pal.")},1)'),
         ("K_PMoyPal", "Palettes moyennes (camions analysés)", 'IF(K_PN=0,"",K_PSx/K_PN)'),
         ("K_PMoyTC", "TC moyen (camions analysés)", 'IF(K_PN=0,"",K_PSy/K_PN)'),
         ("K_LastW", "Dernière semaine (lundi)", f'_xlfn.MAXIFS({C("Lundi")},{C("Visible")},1,{C("Fin réelle")},">0")'),
@@ -881,6 +896,13 @@ def calc_sheet(tmp, sb):
                           f'+{st_("Dépassement toléré")}+{st_("Hors créneau")}),NA())')
         sh.set(f"BY{rr}", f'={st_("Hors créneau")}')
         sh.set(f"BZ{rr}", f'=IF(ISNUMBER(BU{rr}),BU{rr},NA())')
+
+    sh.set("CB1", "Tendance X", b)
+    sh.set("CC1", "Tendance Y", b)
+    sh.set("CB2", '=IF(K_PPente="",NA(),0)')
+    sh.set("CC2", '=IF(K_PPente="",NA(),K_PFixe)')
+    sh.set("CB3", '=IF(K_PPente="",NA(),K_PXmax)')
+    sh.set("CC3", '=IF(K_PPente="",NA(),K_PFixe+K_PPente*K_PXmax)')
 
     xml = V2.simple_sheet_xml(sh, "FF6B7280", {1: 34, 2: 14}, freeze_row=False)
     (tmp / "xl" / "worksheets" / "sheet12.xml").write_text(xml, encoding="utf-8")
@@ -1136,10 +1158,11 @@ def dashboard(tmp, sb, dx):
          '=IF(K_NPal=0,"aucune donnée ZM19 sur la sélection",FIXED(K_PalCam,1)&" palettes par camion en moyenne · "'
          '&K_NPal&" camions")', accent=ORANGE, size=20)
     card(1, P, "TEMPS PAR PALETTE EN PLUS", "=K_PPente", '+0.0" min";-0.0" min"',
-         '=IF(K_PPente="","pas assez de camions avec palettes","chaque palette en plus ajoute en moyenne "'
-         '&TEXT(K_PPente*60,"0")&" s de chargement")', accent=ORANGE, size=20)
+         '=IF(K_PPente="","non calculé : "&K_PN&" camions (minimum "&Param_MinCamPal&") — élargissez la sélection",'
+         '"chaque palette en plus ajoute en moyenne "&TEXT(K_PPente*60,"0")&" s de chargement")', accent=ORANGE, size=20)
     card(2, P, "TEMPS FIXE PAR CAMION", "=K_PFixe", MIN,
-         '=IF(K_PFixe="","","temps qui ne dépend pas des palettes (mise à quai, contrôle, papiers…)")', accent=BLUE,
+         '=IF(K_PFixe="","",IF(K_PAjust=1,"≈ 0 : le temps est quasi proportionnel aux palettes sur cette sélection",'
+         '"temps qui ne dépend pas des palettes (mise à quai, contrôle, papiers…)"))', accent=BLUE,
          size=20)
     card(3, P, "LIEN PALETTES ↔ TEMPS", "=K_PR2", PCT,
          '=IF(K_PR2="","",IF(K_PR2>=0.5,"lien FORT",IF(K_PR2>=0.25,"lien MOYEN","lien FAIBLE"))&" : les palettes '
@@ -1250,11 +1273,13 @@ def scatter_chart(title, xref, yref, color, trend_color):
            '<c:spPr><a:ln w="19050"><a:noFill/></a:ln></c:spPr>'
            f'<c:marker><c:symbol val="circle"/><c:size val="5"/><c:spPr><a:solidFill><a:srgbClr val="{color}">'
            '<a:alpha val="75000"/></a:srgbClr></a:solidFill><a:ln><a:noFill/></a:ln></c:spPr></c:marker>'
-           '<c:trendline><c:name>Tendance</c:name><c:spPr><a:ln w="22225"><a:solidFill>'
-           f'<a:srgbClr val="{trend_color}"/></a:solidFill><a:prstDash val="dash"/></a:ln></c:spPr>'
-           '<c:trendlineType val="linear"/><c:dispRSqr val="0"/><c:dispEq val="0"/></c:trendline>'
            f'<c:xVal><c:numRef><c:f>{xref}</c:f></c:numRef></c:xVal><c:yVal><c:numRef><c:f>{yref}</c:f></c:numRef>'
-           '</c:yVal><c:smooth val="0"/></c:ser>')
+           '</c:yVal><c:smooth val="0"/></c:ser>'
+           '<c:ser><c:idx val="1"/><c:order val="1"/><c:tx><c:v>Tendance (temps fixe + min/palette)</c:v></c:tx>'
+           f'<c:spPr><a:ln w="22225"><a:solidFill><a:srgbClr val="{trend_color}"/></a:solidFill>'
+           '<a:prstDash val="dash"/></a:ln></c:spPr><c:marker><c:symbol val="none"/></c:marker>'
+           '<c:xVal><c:numRef><c:f>_Calc!$CB$2:$CB$3</c:f></c:numRef></c:xVal>'
+           '<c:yVal><c:numRef><c:f>_Calc!$CC$2:$CC$3</c:f></c:numRef></c:yVal><c:smooth val="0"/></c:ser>')
     grid = ('<c:majorGridlines><c:spPr><a:ln w="6350"><a:solidFill><a:srgbClr val="374151"/></a:solidFill></a:ln>'
             '</c:spPr></c:majorGridlines>')
     axl = '<c:spPr><a:ln w="6350"><a:solidFill><a:srgbClr val="4B5563"/></a:solidFill></a:ln></c:spPr>'
@@ -1461,7 +1486,8 @@ def vba_installer():
         m.encode("cp1252")   # the VBA editor works in the Windows code page
     seg = []
     for name, column, cap, ncols, ((c1, r1), (c2, r2)) in SLICERS:
-        seg.append(f'    Segment lo, d, "{column}", "{cap}", "{col(c1 + 1)}{r1 + 1}", "{col(c2)}{r2}", {ncols}')
+        seg.append(f'    Segment lo, d, "{column}", "{cap}", "{col(c1 + 1)}{r1 + 1}", "{col(c2)}{r2}", {ncols}, '
+                   f'{len(seg)}')
     body = [
         "' ===========================================================================",
         "' Shipping Loading - installation des requêtes Power Query (à lancer une fois)",
@@ -1593,8 +1619,8 @@ def vba_installer():
         "End Sub",
         "",
         "Private Sub Segment(lo As ListObject, d As Worksheet, champ As String, titre As String, c1 As String, "
-        "c2 As String, nbCol As Long)",
-        "    Dim sc As SlicerCache, sl As Slicer, r1 As Range, r2 As Range",
+        "c2 As String, nbCol As Long, idx As Long)",
+        "    Dim sc As SlicerCache, sl As Slicer, r1 As Range, r2 As Range, nm As Variant, w2 As Worksheet",
         "    On Error GoTo Pb",
         "    Set r1 = d.Range(c1)",
         "    Set r2 = d.Range(c2)",
@@ -1604,6 +1630,15 @@ def vba_installer():
         "    On Error Resume Next",
         "    sl.Style = \"SlicerStyleDark1\"",
         "    sl.NumberOfColumns = nbCol",
+        "    ' mêmes segments en haut des feuilles de détail",
+        "    For Each nm In Array(" + ", ".join(f'"{x}"' for x in DETAIL_SHEETS) + ")",
+        "        Err.Clear",
+        "        Set w2 = ThisWorkbook.Worksheets(nm)",
+        "        Set sl = sc.Slicers.Add(w2, , , titre, w2.Range(\"B5\").Top, w2.Range(\"B5\").Left + idx * 150, 145, "
+        "w2.Range(\"B5:B9\").Height)",
+        "        sl.Style = \"SlicerStyleLight1\"",
+        "        If Err.Number <> 0 Then Note \"Segment \" & champ & \" sur \" & nm & \" : \" & Err.Description",
+        "    Next nm",
         "    Exit Sub",
         "Pb:",
         "    Note \"Segment \" & champ & \" : \" & Err.Description",
