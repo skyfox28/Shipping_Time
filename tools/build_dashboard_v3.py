@@ -55,6 +55,8 @@ NCR = 14   # slot rows on the dashboard
 NW = 12    # weeks in the trend
 NK = 10    # top caristes / transporteurs
 NH = 15    # top trucks hors créneau
+PAL_BANDS = [("1 à 9 pal.", 1, 10), ("10 à 19 pal.", 10, 20), ("20 à 29 pal.", 20, 30), ("30 à 39 pal.", 30, 40),
+             ("40 à 49 pal.", 40, 50), ("50 pal. et +", 50, 10000)]
 
 EPOCH = dt.datetime(1899, 12, 30)
 
@@ -208,7 +210,8 @@ def query_table_parts(tmp, sb, *, part, sheet, tname, data, calc, styles, widths
             sh.set(f"{col(j)}{i}", v if v is not None else None, styles.get(n))
     for i in range(2, cap + 1):
         for n, f in calc:
-            sh.set(f"{cmap[n]}{i}", f'=IF(INDEX($A:$A,ROW())="","",{f})', styles.get(n))
+            sh.set(f"{cmap[n]}{i}", f"={f[1:]}" if f.startswith("!") else f'=IF(INDEX($A:$A,ROW())="","",{f})',
+                   styles.get(n))
     allc = names + ["_sep"] + [n for n, _ in calc]
     cols = "".join(f'<col min="{j}" max="{j}" width="{2 if n == "_sep" else widths.get(n, 14)}" customWidth="1"'
                    + (f' style="{styles[n]}"' if n in styles else "") + "/>" for j, n in enumerate(allc, 1))
@@ -252,6 +255,12 @@ def camions_sheet(tmp, sb, cam):
         ("Process (min)", f'IF(AND(ISNUMBER({r("Début réel")}),ISNUMBER({r("Sortie marchandise")})),'
                           f'ROUND(({r("Sortie marchandise")}-{r("Début réel")})*1440,0),"")'),
         ("Min / palette", f'IF(AND({r("Mesure valide")}=1,N({r("Palettes")})>0),ROUND({r("TC (min)")}/{r("Palettes")},1),"")'),
+        ("Analyse pal.", f'IF(AND({r("Visible")}=1,{r("Exclu")}=0,{r("Mesure valide")}=1,N({r("Palettes")})>0),1,0)'),
+        ("Pal. (graph)", f'!IF(N({r("Analyse pal.")})=1,{r("Palettes")},NA())'),
+        ("TC (graph)", f'!IF(N({r("Analyse pal.")})=1,{r("TC (min)")},NA())'),
+        ("Pal×TC", f'IF({r("Analyse pal.")}=1,{r("Palettes")}*{r("TC (min)")},0)'),
+        ("Pal²", f'IF({r("Analyse pal.")}=1,{r("Palettes")}^2,0)'),
+        ("TC²", f'IF({r("Analyse pal.")}=1,{r("TC (min)")}^2,0)'),
         ("Exclu", f'IF(COUNTIF(Exclusions_Input[ExclKey],{r("Transporteur")}&"|"&ROUND(MOD({r("Début prévu")},1)*86400,0))>0,1,0)'),
         ("Statut créneau", f'IF({r("Exclu")}=1,"Exclu",IF(NOT(ISNUMBER({r("Fin réelle")})),"Non réalisé",'
                            f'IF(OR({r("Écart OK")}=0,N({r("TC (min)")})>Param_TCMax),"À vérifier",IF({r("Dépassement (min)")}<=0,"Dans le créneau",'
@@ -275,7 +284,9 @@ def camions_sheet(tmp, sb, cam):
           "Fin créneau": k["dtm"], "TC (min)": k["min"], "Mesure valide": k["flag"], "Démarrage (min)": k["smin"],
           "Écart OK": k["flag"], "Dépassement (min)": k["smin"], "Fin vers sortie (min)": k["smin"],
           "Process (min)": k["min"], "Exclu": k["flag"], "Rang hors": k["grey"], "Visible": k["flag"],
-          "Semaine": k["txt"], "Créneau": k["txt"], "Palettes": k["int"], "Min / palette": k["min1"]}
+          "Semaine": k["txt"], "Créneau": k["txt"], "Palettes": k["int"], "Min / palette": k["min1"],
+          "Analyse pal.": k["flag"], "Pal. (graph)": k["grey"], "TC (graph)": k["grey"], "Pal×TC": k["grey"],
+          "Pal²": k["grey"], "TC²": k["grey"]}
     w = {"Clé": 24, "Date": 11, "Semaine": 10, "Lundi": 11, "Transporteur": 13, "Créneau": 9, "Heure créneau": 8,
          "Début prévu": 15, "Fin prévue VTTK": 15, "Début réel": 15, "Fin réelle": 15, "Début transport": 15,
          "Sortie marchandise": 15, "Cariste": 12, "Nb livraisons": 9, "Nb bons VTTK": 9, "Nb colis": 8,
@@ -505,6 +516,10 @@ GUIDE = [
      "au camion par le n° de transport (VTTK) et, à défaut, par le n° de livraison (LIKP). Min / palette = temps "
      "de chargement ÷ palettes (mesures valides seulement). Les UM dont ni le transport ni la livraison ne sont "
      "dans les fichiers LIKP / VTTK sont ignorées (colonne Rattachée = 0 dans ZM19_DATA).", ""),
+    ("Dashboard, page 3 « Palettes et temps de chargement » : temps moyen par tranche de palettes, nuage de points "
+     "(un point = un camion) avec sa tendance. Temps par palette en plus = pente de la tendance ; temps fixe = temps "
+     "qui ne dépend pas des palettes ; lien palettes ↔ temps (R²) = part des écarts de temps expliquée par le nombre "
+     "de palettes (fort ≥ 50 %, moyen ≥ 25 %, faible en dessous : d'autres causes pèsent alors davantage).", ""),
     ("Chaîne de calcul : LIKP_DATA + VTTK_DATA + ZM19_DATA (fichiers SAP) → requête Camions_PQ (un camion par ligne, date et "
      "heure complètes) → onglet Camions → tableaux de stats → Dashboard. Aucune limite de lignes.", ""),
     ("2. Le tableau de bord", "h"),
@@ -611,6 +626,19 @@ def calc_sheet(tmp, sb):
         ("K_NZ", "UM ZM19 rattachées", 'COUNTIFS(TblZM19[Rattachée],1)'),
         ("K_ZHors", "UM ZM19 hors LIKP / VTTK", 'COUNTIFS(TblZM19[Rattachée],0)'),
         ("K_ZInc", "UM ZM19 au code inconnu", 'COUNTIFS(TblZM19[Code connu],0,TblZM19[Rattachée],1)'),
+        ("K_PN", "Analyse palettes : camions", f'COUNTIFS({C("Analyse pal.")},1)'),
+        ("K_PSx", "Σ palettes", f'SUMIFS({C("Palettes")},{C("Analyse pal.")},1)'),
+        ("K_PSy", "Σ TC", f'SUMIFS({C("TC (min)")},{C("Analyse pal.")},1)'),
+        ("K_PSxy", "Σ pal×TC", f'SUM({C("Pal×TC")})'),
+        ("K_PSx2", "Σ pal²", f'SUM({C("Pal²")})'),
+        ("K_PSy2", "Σ TC²", f'SUM({C("TC²")})'),
+        ("K_PDx", "dénominateur x", 'K_PN*K_PSx2-K_PSx^2'),
+        ("K_PDy", "dénominateur y", 'K_PN*K_PSy2-K_PSy^2'),
+        ("K_PPente", "Minutes par palette en plus (pente)", 'IF(OR(K_PN<3,K_PDx<=0),"",(K_PN*K_PSxy-K_PSx*K_PSy)/K_PDx)'),
+        ("K_PFixe", "Temps fixe par camion (ordonnée)", 'IF(K_PPente="","",(K_PSy-K_PPente*K_PSx)/K_PN)'),
+        ("K_PR2", "R² palettes / temps", 'IF(OR(K_PPente="",K_PDy<=0),"",(K_PN*K_PSxy-K_PSx*K_PSy)^2/(K_PDx*K_PDy))'),
+        ("K_PMoyPal", "Palettes moyennes (camions analysés)", 'IF(K_PN=0,"",K_PSx/K_PN)'),
+        ("K_PMoyTC", "TC moyen (camions analysés)", 'IF(K_PN=0,"",K_PSy/K_PN)'),
         ("K_LastW", "Dernière semaine (lundi)", f'_xlfn.MAXIFS({C("Lundi")},{C("Visible")},1,{C("Fin réelle")},">0")'),
         ("K_W", "Dernière semaine (libellé)", 'IFERROR(INDEX(TblSemaines[Semaine],MATCH(K_LastW,TblSemaines[Lundi],0)),"—")'),
         ("K_WResp", "Respect dernière semaine", 'IFERROR(INDEX(TblSemaines[% respect],MATCH(K_LastW,TblSemaines[Lundi],0)),"")'),
@@ -697,7 +725,7 @@ def calc_sheet(tmp, sb):
             for j, c in enumerate([who] + cols_):
                 sh.set(f"{col(c0 + 1 + j)}{rr}", f'=IF({key}="","",INDEX({T}[{c}],MATCH({key},{T}[Rang],0)))')
     top(36, "TblCaristes", "Cariste", ["Camions", "TC moyen (min)", "% < seuil", "% respect", "Hors créneau",
-                                       "Palettes", "Min / palette"])
+                                       "Palettes", "Pal. / camion"])
     top(46, "TblTransporteurs", "Transporteur", ["Camions", "TC moyen (min)", "Démarrage moyen (min)", "% respect",
                                                  "Hors créneau"])
 
@@ -712,6 +740,29 @@ def calc_sheet(tmp, sb):
         sh.set(f"BA{rr}", f'=IFERROR(LARGE({C("Rang hors")},{k + 1}),"")')
         for j, c in enumerate(hcols):
             sh.set(f"{col(54 + j)}{rr}", f'=IF($BA{rr}="","",INDEX({C(c)},MATCH($BA{rr},{C("Rang hors")},0)))')
+
+    # --- palettes bands (BP:BZ)
+    hdr = ["Tranche", "Min", "Max", "Mesures", "Pal. moy.", "TC moyen (min)", "Min / palette", "Réalisés",
+           "% respect", "Hors", "TC graph"]
+    for j, h in enumerate(hdr):
+        sh.set(f"{col(68 + j)}1", h, b)
+    for k, (lab, lo, hi) in enumerate(PAL_BANDS):
+        rr = k + 2
+        rng_ = f'{C("Palettes")},">="&$BQ{rr},{C("Palettes")},"<"&$BR{rr}'
+        an = f'{C("Analyse pal.")},1,{rng_}'
+        sh.set(f"BP{rr}", lab)
+        sh.set(f"BQ{rr}", lo)
+        sh.set(f"BR{rr}", hi)
+        sh.set(f"BS{rr}", f"=COUNTIFS({an})")
+        sh.set(f"BT{rr}", f'=IFERROR(AVERAGEIFS({C("Palettes")},{an}),"")')
+        sh.set(f"BU{rr}", f'=IFERROR(AVERAGEIFS({C("TC (min)")},{an}),"")')
+        sh.set(f"BV{rr}", f'=IFERROR(SUMIFS({C("TC (min)")},{an})/SUMIFS({C("Palettes")},{an}),"")')
+        sh.set(f"BW{rr}", f'=COUNTIFS({BASE},{rng_},{C("Fin réelle")},">0")')
+        st_ = lambda v: f'COUNTIFS({BASE},{rng_},{C("Statut créneau")},"{v}")'  # noqa: E731
+        sh.set(f"BX{rr}", f'=IFERROR(({st_("Dans le créneau")}+{st_("Dépassement toléré")})/({st_("Dans le créneau")}'
+                          f'+{st_("Dépassement toléré")}+{st_("Hors créneau")}),NA())')
+        sh.set(f"BY{rr}", f'={st_("Hors créneau")}')
+        sh.set(f"BZ{rr}", f'=IF(ISNUMBER(BU{rr}),BU{rr},NA())')
 
     xml = V2.simple_sheet_xml(sh, "FF6B7280", {1: 34, 2: 14}, freeze_row=False)
     (tmp / "xl" / "worksheets" / "sheet12.xml").write_text(xml, encoding="utf-8")
@@ -752,7 +803,7 @@ def dashboard(tmp, sb, dx):
         return sb.xf(size, bold, color=color, fill=CARD2 if zebra else CARD, halign=align, fmt=fmt,
                      indent=1 if align == "left" else 0)
 
-    last_row = 118
+    last_row = 162
     for r in range(1, last_row + 1):
         for c in range(1, 27):
             sh.set(f"{col(c)}{r}", None, S["bg"])
@@ -760,6 +811,7 @@ def dashboard(tmp, sb, dx):
          22: 12}
     for r in range(6, 13):
         H[r] = 22
+    H.update({121: 20, 122: 40, 123: 30, 124: 10})
     for r in range(23, last_row + 1):
         H.setdefault(r, 18)
     sh.heights.update(H)
@@ -817,11 +869,8 @@ def dashboard(tmp, sb, dx):
          'IF(K_WResp="","",TEXT((K_WResp-K_W1Resp)*100,"+0;-0;0"))&" pts)")', accent=GOOD, size=18, cf=resp_cf)
     card(1, B, "CHARGEMENTS RAPIDES", "=K_Pct45", PCT,
          '="part des chargements < "&Param_SeuilTC&" min · objectif "&TEXT(Param_ObjPct45*100,"0")&" %"', size=18, cf=p45_cf)
-    card(2, B, "PALETTES CHARGÉES", "=K_Pal", INT,
-         '=IF(K_NPal=0,"aucune donnée ZM19 sur la sélection",TEXT(K_PalCam,"0.0")&" pal./camion · "&IF(K_MinPal="","—",'
-         'TEXT(K_MinPal,"0.0")&" min/palette")&" · "&K_NPal&" camions")', accent=ORANGE, size=18)
-    card(3, B, "PROCESS TOTAL", "=K_Proc", DUR,
-         '="début chargement → sortie march. · fin → sortie : "&IF(ISNUMBER(K_FS),TEXT(K_FS*1440,"0")&" min","—")', size=18)
+    card(2, B, "FIN CHARGEMENT → SORTIE", "=K_FS", DUR, "moyenne : fin de chargement → sortie marchandise", size=18)
+    card(3, B, "PROCESS TOTAL", "=K_Proc", DUR, "début chargement → sortie march.", size=18)
     card(4, B, "SAISIES À VÉRIFIER", "=K_Verif", INT,
          '="dont "&K_MesInv&" durées hors "&Param_TCMin&" min – "&Param_TCMax&" min · détail : onglet Camions"', accent=WARN, size=18)
 
@@ -878,7 +927,7 @@ def dashboard(tmp, sb, dx):
     sh.block("B74:L74", f"CARISTES  —  top {NK} par nombre de camions", S["section"])
     sh.block("N74:Y74", f"TRANSPORTEURS  —  top {NK} par nombre de camions", S["section"])
     for rng, t, al in [("B75:C75", "Cariste", "left"), ("D75", "Camions", "center"), ("E75", "Pal.", "center"),
-                       ("F75:G75", "TC moyen", "center"), ("H75", "Min/pal", "center"),
+                       ("F75:G75", "TC moyen", "center"), ("H75", "Pal/cam", "center"),
                        ("I75:J75", "Rapides", "center"), ("K75:L75", "% respect", "center"),
                        ("N75:P75", "Transporteur", "left"), ("Q75:R75", "Camions", "center"),
                        ("S75:T75", "TC moyen", "center"), ("U75:V75", "Démarrage", "center"),
@@ -958,6 +1007,56 @@ def dashboard(tmp, sb, dx):
                           "(passage de minuit géré)  ·  Heures SAP à 00:00 ignorées  ·  Cariste = « Modifié par » le plus "
                           "fréquent des livraisons du camion.", S["note"])
 
+    # --- palettes vs loading time: rows 120-162 (page 3)
+    sh.block("B120:Y120", "PALETTES ET TEMPS DE CHARGEMENT  —  le nombre de palettes explique-t-il le temps de chargement ?",
+             S["section"])
+    P = (121, 122, 123)
+    card(0, P, "PALETTES CHARGÉES", "=K_Pal", INT,
+         '=IF(K_NPal=0,"aucune donnée ZM19 sur la sélection",TEXT(K_PalCam,"0.0")&" palettes par camion en moyenne · "'
+         '&K_NPal&" camions")', accent=ORANGE, size=20)
+    card(1, P, "TEMPS PAR PALETTE EN PLUS", "=K_PPente", '+0.0" min";-0.0" min"',
+         '=IF(K_PPente="","pas assez de camions avec palettes","chaque palette en plus ajoute en moyenne "'
+         '&TEXT(K_PPente*60,"0")&" s de chargement")', accent=ORANGE, size=20)
+    card(2, P, "TEMPS FIXE PAR CAMION", "=K_PFixe", MIN,
+         '=IF(K_PFixe="","","temps qui ne dépend pas des palettes (mise à quai, contrôle, papiers…)")', accent=BLUE,
+         size=20)
+    card(3, P, "LIEN PALETTES ↔ TEMPS", "=K_PR2", PCT,
+         '=IF(K_PR2="","",IF(K_PR2>=0.5,"lien FORT",IF(K_PR2>=0.25,"lien MOYEN","lien FAIBLE"))&" : les palettes '
+         'expliquent "&TEXT(K_PR2*100,"0")&" % des écarts de temps")', accent=BLUE, size=20)
+    card(4, P, "CAMIONS ANALYSÉS", "=K_PN", INT,
+         '="mesures valides avec palettes ZM19 · "&K_ZHors&" UM ZM19 hors LIKP/VTTK ignorées"', accent=GREY, size=20)
+
+    sh.block("B125:L125", "TEMPS DE CHARGEMENT PAR TRANCHE DE PALETTES", S["section"])
+    sh.block("N125:Y125", "TEMPS MOYEN SELON LE NOMBRE DE PALETTES", S["section"])
+    for rng, t, al in [("B126:C126", "Palettes", "left"), ("D126", "Camions", "center"), ("E126:F126", "Pal. moy.", "center"),
+                       ("G126:H126", "TC moyen", "center"), ("I126:J126", "Min / palette", "center"),
+                       ("K126:L126", "% respect", "center")]:
+        sh.block(rng, t, th(al))
+    for k in range(len(PAL_BANDS)):
+        r, s_ = 127 + k, k + 2
+        z = k % 2 == 1
+        e = f'_Calc!$BS{s_}=0'
+        sh.block(f"B{r}:C{r}", f"=_Calc!BP{s_}", td(align="left", zebra=z, bold=True))
+        sh.block(f"D{r}", f'=_Calc!BS{s_}', td(INT, zebra=z))
+        sh.block(f"E{r}:F{r}", f'=IF({e},"",_Calc!BT{s_})', td("0.0", zebra=z))
+        sh.block(f"G{r}:H{r}", f'=IF({e},"",_Calc!BU{s_}/1440)', td(DUR, zebra=z, bold=True))
+        sh.block(f"I{r}:J{r}", f'=IF({e},"",_Calc!BV{s_})', td('0.0" min"', zebra=z))
+        sh.block(f"K{r}:L{r}", f'=IF(ISNUMBER(_Calc!BX{s_}),_Calc!BX{s_},"")', td(PCT, zebra=z, bold=True))
+    nb = len(PAL_BANDS)
+    CF.append((f"G127:G{126 + nb}", [(f.replace("X", "G127"), c) for f, c in tc_cf]))
+    CF.append((f"K127:K{126 + nb}", [(f.replace("X", "K127"), c) for f, c in resp_cf]))
+    sh.block(f"B{128 + nb}:L{132 + nb}",
+             '="Lecture : si le temps moyen monte nettement d\'une tranche à l\'autre, le nombre de palettes pèse sur le '
+             'chargement. Tendance actuelle : "&IF(K_PPente="","—",TEXT(K_PFixe,"0")&" min + "&TEXT(K_PPente,"0.00")'
+             '&" min par palette (ex. 30 palettes ≈ "&TEXT(K_PFixe+30*K_PPente,"0")&" min)")&". Seuls les camions avec '
+             'une mesure valide et des palettes ZM19 sont pris en compte ; les segments du tableau de bord s\'appliquent."',
+             S["note"])
+    sh.block("B142:L142", "CHAQUE CAMION : PALETTES × TEMPS DE CHARGEMENT", S["section"])
+    sh.block("N142:Y142", "RESPECT DU CRÉNEAU PAR TRANCHE DE PALETTES", S["section"])
+    sh.block("B162:Y162", "Un point = un camion (mesure valide). Ligne orange = tendance : temps fixe + minutes par palette. "
+                          "Palettes = unités de manutention ZM19 converties avec l'onglet Codes_Palettes, rattachées au "
+                          "camion par n° de transport (VTTK) ou n° de livraison (LIKP).", S["note"])
+
     # --- XML
     widths = {1: 2.5}
     for c in range(2, 26):
@@ -978,7 +1077,8 @@ def dashboard(tmp, sb, dx):
         cf_xml += "</conditionalFormatting>"
     tail = ('<pageMargins left="0.25" right="0.25" top="0.3" bottom="0.3" header="0.2" footer="0.2"/>'
             '<pageSetup paperSize="9" orientation="portrait" fitToHeight="0"/>'
-            '<rowBreaks count="1" manualBreakCount="1"><brk id="55" max="16383" man="1"/></rowBreaks>'
+            '<rowBreaks count="2" manualBreakCount="2"><brk id="55" max="16383" man="1"/>'
+            '<brk id="118" max="16383" man="1"/></rowBreaks>'
             '<drawing r:id="rId1"/>')
     xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
            f'<worksheet {WS_NS}><sheetPr><tabColor rgb="FF338CED"/><pageSetUpPr fitToPage="1"/></sheetPr>'
@@ -1011,6 +1111,41 @@ def line_multi(title, cat, series, val_fmt, val_max=None):
     return V2._space(plot, True, title)
 
 
+def lbl_fmt(xml, fmt):
+    """Number format for the data labels of a chart."""
+    return xml.replace("<c:dLbls>", f'<c:dLbls><c:numFmt formatCode="{escape(fmt, {chr(34): "&quot;"})}" sourceLinked="0"/>')
+
+
+def scatter_chart(title, xref, yref, color, trend_color):
+    tx = V2._txpr
+    ser = ('<c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Camions</c:v></c:tx>'
+           '<c:spPr><a:ln w="19050"><a:noFill/></a:ln></c:spPr>'
+           f'<c:marker><c:symbol val="circle"/><c:size val="5"/><c:spPr><a:solidFill><a:srgbClr val="{color}">'
+           '<a:alpha val="75000"/></a:srgbClr></a:solidFill><a:ln><a:noFill/></a:ln></c:spPr></c:marker>'
+           '<c:trendline><c:name>Tendance</c:name><c:spPr><a:ln w="22225"><a:solidFill>'
+           f'<a:srgbClr val="{trend_color}"/></a:solidFill><a:prstDash val="dash"/></a:ln></c:spPr>'
+           '<c:trendlineType val="linear"/><c:dispRSqr val="0"/><c:dispEq val="0"/></c:trendline>'
+           f'<c:xVal><c:numRef><c:f>{xref}</c:f></c:numRef></c:xVal><c:yVal><c:numRef><c:f>{yref}</c:f></c:numRef>'
+           '</c:yVal><c:smooth val="0"/></c:ser>')
+    grid = ('<c:majorGridlines><c:spPr><a:ln w="6350"><a:solidFill><a:srgbClr val="374151"/></a:solidFill></a:ln>'
+            '</c:spPr></c:majorGridlines>')
+    axl = '<c:spPr><a:ln w="6350"><a:solidFill><a:srgbClr val="4B5563"/></a:solidFill></a:ln></c:spPr>'
+
+    def ax(i, other, pos, fmt, label):
+        ttl = (f'<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="800" b="0"/></a:pPr><a:r>'
+               f'<a:rPr lang="fr-FR" sz="800" b="0"><a:solidFill><a:srgbClr val="9CA3AF"/></a:solidFill></a:rPr>'
+               f'<a:t>{label}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>')
+        return (f'<c:valAx><c:axId val="{i}"/><c:scaling><c:orientation val="minMax"/><c:min val="0"/></c:scaling>'
+                f'<c:delete val="0"/><c:axPos val="{pos}"/>{grid if pos == "l" else ""}{ttl}'
+                f'<c:numFmt formatCode="{escape(fmt, {chr(34): "&quot;"})}" sourceLinked="0"/><c:majorTickMark val="none"/>'
+                f'<c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/>{axl}{tx(800, "9CA3AF")}'
+                f'<c:crossAx val="{other}"/><c:crosses val="autoZero"/><c:crossBetween val="midCat"/></c:valAx>')
+    plot = ('<c:scatterChart><c:scatterStyle val="lineMarker"/><c:varyColors val="0"/>' + ser
+            + '<c:axId val="3001"/><c:axId val="3002"/></c:scatterChart>'
+            + ax(3001, 3002, "b", "0", "Palettes du camion") + ax(3002, 3001, "l", '0" min"', "Temps de chargement"))
+    return V2._space(plot, True, title)
+
+
 SLICERS = [  # name, column (table column id), caption, columns, anchor ((c1,r1),(c2,r2))
     ("Semaine", "Semaine", "Semaine", 2, ((1, 5), (5, 12))),
     ("Date", "Date", "Date", 2, ((5, 5), (9, 12))),
@@ -1022,6 +1157,8 @@ SLICERS = [  # name, column (table column id), caption, columns, anchor ((c1,r1)
 
 def charts_drawing_slicers(tmp):
     n2, w2 = NCR + 1, NW + 1
+    nb = len(PAL_BANDS) + 1
+    _sh, cm, cap = PSEUDO[CAM]
     charts = [
         (V2.bar_chart("Camions réalisés par créneau (heure de début)", f"_Calc!$D$2:$D${n2}",
                       [("Dans le créneau", f"_Calc!$G$2:$G${n2}", GOOD[2:]),
@@ -1040,6 +1177,16 @@ def charts_drawing_slicers(tmp):
                     [("TC moyen", f"_Calc!$W$2:$W${w2}", BLUE[2:], False),
                      ("Objectif", f"_Calc!$X$2:$X${w2}", GREY[2:], True)], '0" min"'),
          (13, 56), (25, 71)),
+        (lbl_fmt(V2.bar_chart("Temps moyen de chargement par tranche de palettes (min)", f"_Calc!$BP$2:$BP${nb}",
+                              [("TC moyen", f"_Calc!$BZ$2:$BZ${nb}", ORANGE[2:])], '0" min"', labels=True), '0" min"'),
+         (13, 125), (25, 140)),
+        (scatter_chart("Temps de chargement selon le nombre de palettes", f"Camions!${cm['Pal. (graph)']}$2:"
+                       f"${cm['Pal. (graph)']}${cap}", f"Camions!${cm['TC (graph)']}$2:${cm['TC (graph)']}${cap}",
+                       BLUE[2:], ORANGE[2:]),
+         (1, 142), (12, 161)),
+        (lbl_fmt(V2.bar_chart("% respect du créneau par tranche de palettes", f"_Calc!$BP$2:$BP${nb}",
+                              [("% respect", f"_Calc!$BX$2:$BX${nb}", GOOD[2:])], "0%", labels=True), "0%"),
+         (13, 142), (25, 161)),
         (V2.bar_chart("Camions par tranche de temps de chargement", "_Calc!$AC$2:$AC$7",
                       [("Camions", "_Calc!$AD$2:$AD$7", BLUE[2:])], "0", labels=True),
          (1, 106), (12, 117)),
