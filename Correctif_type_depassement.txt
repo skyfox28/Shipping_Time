@@ -1,0 +1,26 @@
+' Correctif : « cause » des hors créneau remplacée par un constat neutre (début tardif / chargement long)
+' Pour un classeur déjà installé. Alt+F11 > Insertion > Module > coller > F5, puis Ctrl+S (.xlsx, OUI)
+Sub CorrectifTypeDepassement()
+    Dim ws As Worksheet, co As ChartObject, sr As Series
+    Application.ScreenUpdating = False
+    For Each ws In ThisWorkbook.Worksheets
+        ws.UsedRange.Replace What:="Démarrage tardif", Replacement:="Début tardif", LookAt:=xlPart, MatchCase:=False
+        ws.UsedRange.Replace What:="démarrage tardif", Replacement:="début tardif", LookAt:=xlPart, MatchCase:=True
+        ws.UsedRange.Replace What:="Cause dominante", Replacement:="Type dominant", LookAt:=xlPart
+        ws.UsedRange.Replace What:="Cause", Replacement:="Type de dépassement", LookAt:=xlWhole
+        For Each co In ws.ChartObjects
+            For Each sr In co.Chart.SeriesCollection
+                If sr.Name = "Démarrage tardif" Then sr.Name = "Début tardif"
+            Next sr
+            If co.Chart.HasTitle Then
+                If co.Chart.ChartTitle.Text = "Hors créneau par créneau : cause" Then co.Chart.ChartTitle.Text = "Hors créneau par créneau : début tardif / chargement long"
+            End If
+        Next co
+    Next ws
+    With ThisWorkbook.Worksheets("Dashboard")
+        .Range("B56").Value = "HORS CRÉNEAU  —  début tardif ou chargement long ?"
+        .Range("B72").Formula = "=""Début tardif = le chargement a commencé en retard (arrivée du camion ou préparation : non identifiable dans SAP).  Chargement long = durée au-delà de l'objectif (""&Param_ObjTC&"" min).  Statut « À vérifier » (exclu du respect) : début réel à plus de ""&Param_EcartMax&"" h de l'heure prévue ou chargement de plus de ""&Param_TCMax&"" min."""
+    End With
+    Application.ScreenUpdating = True
+    MsgBox "Correctif appliqué.", vbInformation
+End Sub

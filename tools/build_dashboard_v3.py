@@ -99,7 +99,7 @@ PARAMS = [  # name, label, value, unit, explanation, number format
     ("Param_SeuilRespect", "Seuil d'alerte respect du créneau", 0.70, "%",
      "Orange entre le seuil et l'objectif, rouge en dessous.", "0%"),
     ("Param_ObjTC", "Objectif temps moyen de chargement", 35, "min",
-     "Vert si ≤ objectif, orange jusqu'à +25 %, rouge au-delà. Sert aussi à déterminer la cause d'un retard.", "0"),
+     "Vert si ≤ objectif, orange jusqu'à +25 %, rouge au-delà. Sert aussi à classer un hors créneau en « chargement long ».", "0"),
     ("Param_ObjPct45", "Objectif % chargements rapides", 0.85, "%",
      "Vert si atteint, orange jusqu'à −15 pts, rouge en dessous.", "0%"),
 ]
@@ -267,9 +267,9 @@ def camions_sheet(tmp, sb, cam):
         ("Statut créneau", f'IF({r("Exclu")}=1,"Exclu",IF(NOT(ISNUMBER({r("Fin réelle")})),"Non réalisé",'
                            f'IF(OR({r("Écart OK")}=0,N({r("TC (min)")})>Param_TCMax),"À vérifier",IF({r("Dépassement (min)")}<=0,"Dans le créneau",'
                            f'IF({r("Dépassement (min)")}<=Param_Tolerance,"Dépassement toléré","Hors créneau")))))'),
-        ("Cause", f'IF({r("Statut créneau")}<>"Hors créneau","",IF({r("Démarrage (min)")}="","Non déterminée",'
+        ("Type dépassement", f'IF({r("Statut créneau")}<>"Hors créneau","",IF({r("Démarrage (min)")}="","Non déterminée",'
                   f'IF({r("Démarrage (min)")}>=IF({r("TC (min)")}="",0,{r("TC (min)")}-Param_ObjTC),'
-                  f'"Démarrage tardif","Chargement long")))'),
+                  f'"Début tardif","Chargement long")))'),
         ("Statut données", f'IF({r("Exclu")}=1,"Exclu",IF({r("Nb bons VTTK")}=0,"Sans bon VTTK",'
                            f'IF({r("Nb livraisons")}=0,"Sans livraison LIKP",IF(NOT(ISNUMBER({r("Fin réelle")})),'
                            f'"Chargement non saisi",IF({r("Écart OK")}=0,"Chargé un autre jour",'
@@ -296,7 +296,7 @@ def camions_sheet(tmp, sb, cam):
          "Sortie marchandise": 15, "Cariste": 12, "Nb livraisons": 9, "Nb bons VTTK": 9, "Nb colis": 8,
          "N° transports": 24, "Source": 12, "Fin créneau": 15, "TC (min)": 9, "Mesure valide": 8,
          "Démarrage (min)": 11, "Écart OK": 7, "Dépassement (min)": 11, "Fin vers sortie (min)": 11,
-         "Process (min)": 9, "Exclu": 6, "Statut créneau": 18, "Cause": 16, "Statut données": 22, "Rang hors": 8,
+         "Process (min)": 9, "Exclu": 6, "Statut créneau": 18, "Type dépassement": 16, "Statut données": 22, "Rang hors": 8,
          "Visible": 7, "Palettes": 9, "Min / palette": 9}
     rows = cam[PQ.CAMIONS_COLS].astype(object).where(cam[PQ.CAMIONS_COLS].notna(), None).values.tolist()
     return query_table_parts(tmp, sb, part="sheet2.xml", sheet="Camions", table_no=10, table_id=10, tname=CAM, qt_no=3, conn_id=3,
@@ -318,10 +318,10 @@ def creneau_sheet(tmp, sb, values):
                       f'({r("Dans le créneau")}+{r("Toléré")})/({r("Dans le créneau")}+{r("Toléré")}+{r("Hors créneau")}))'),
         ("TC moyen (min)", f'IFERROR(AVERAGEIFS({C("TC (min)")},{by},{C("Mesure valide")},1),"")'),
         ("Démarrage moyen (min)", f'IFERROR(AVERAGEIFS({C("Démarrage (min)")},{by},{C("Écart OK")},1),"")'),
-        ("Démarrage tardif", f'COUNTIFS({by},{C("Cause")},"Démarrage tardif")'),
-        ("Chargement long", f'COUNTIFS({by},{C("Cause")},"Chargement long")'),
-        ("Cause dominante", f'IF({r("Hors créneau")}=0,"—",IF({r("Démarrage tardif")}>={r("Chargement long")},'
-                            f'"Démarrage tardif","Chargement long"))'),
+        ("Début tardif", f'COUNTIFS({by},{C("Type dépassement")},"Début tardif")'),
+        ("Chargement long", f'COUNTIFS({by},{C("Type dépassement")},"Chargement long")'),
+        ("Type dominant", f'IF({r("Hors créneau")}=0,"—",IF({r("Début tardif")}>={r("Chargement long")},'
+                            f'"Début tardif","Chargement long"))'),
         ("Palettes", f'SUMIFS({C("Palettes")},{by})'),
         ("Pal. / camion", f'IFERROR(AVERAGEIFS({C("Palettes")},{by},{C("Palettes")},">0"),"")'),
         ("Min / palette", f'IFERROR(SUMIFS({C("TC (min)")},{by},{C("Mesure valide")},1,{C("Palettes")},">0")'
@@ -331,9 +331,9 @@ def creneau_sheet(tmp, sb, values):
     k = table_styles(sb)
     st = {"Heure": k["int"], "Créneau": k["txt"], "Camions": k["int"], "Dans le créneau": k["int"], "Toléré": k["int"],
           "Hors créneau": k["int"], "% respect": k["pct"], "TC moyen (min)": k["min"],
-          "Démarrage moyen (min)": k["smin"], "Démarrage tardif": k["int"], "Chargement long": k["int"],
+          "Démarrage moyen (min)": k["smin"], "Début tardif": k["int"], "Chargement long": k["int"],
           "Ordre": k["int"], "Palettes": k["int"], "Pal. / camion": k["dec1"], "Min / palette": k["min1"]}
-    w = {"Cause dominante": 18, "Démarrage moyen (min)": 13}
+    w = {"Type dominant": 18, "Démarrage moyen (min)": 13}
     return query_table_parts(tmp, sb, part="sheet3.xml", sheet="CreneauStats", table_no=11, table_id=11, tname=T, qt_no=4, conn_id=4,
                              qname="Liste_Creneaux", data=(["Heure"], values), calc=calc, styles=st, widths=w,
                              tab="FF0AAC23", hstyle=k["head"], cstyle=k["chead"])
@@ -546,15 +546,16 @@ def detail_sheets(tmp, sb, dx):
         ("Retard au démarrage", Nu("Démarrage (min)"), SMIN2, 11, "center"),
         ("Temps de chargement", f'IF({I("TC (min)")}="","",{I("TC (min)")}/1440)', DUR, 11, "center"),
         ("Palettes", f'IF({I("Palettes")}="","",{I("Palettes")})', "0", 9, "center"),
-        ("Cause", Tx("Cause"), "General", 17, None), ("N° transports", Tx("N° transports"), "General", 26, None),
+        ("Type dépassement", Tx("Type dépassement"), "General", 17, None), ("N° transports", Tx("N° transports"), "General", 26, None),
     ]
     detail_sheet(tmp, sb, part="sheet15.xml", title="Camions hors créneau — détail",
-                 intro="Fin de chargement plus de « tolérance » minutes après la fin du créneau. Liste du plus récent au "
+                 intro="Fin de chargement plus de « tolérance » minutes après la fin du créneau. Début tardif = chargement "
+                       "commencé en retard (camion ou préparation, non identifiable dans SAP). Liste du plus récent au "
                        "plus ancien ; elle suit les segments du Dashboard.",
                  rank="Rang hors date", n=400, cols=hors_cols, tab="FFDC3C3D",
-                 count_formula='=K_Hors&" camions hors créneau dans la sélection  ·  démarrage tardif : "&K_DT&'
+                 count_formula='=K_Hors&" camions hors créneau dans la sélection  ·  début tardif : "&K_DT&'
                                '"  ·  chargement long : "&K_CL',
-                 cf=[(11, [('X="Démarrage tardif"', dx["FFF4A26B"]), ('X="Chargement long"', dx["FF93C5FD"])])])
+                 cf=[(11, [('X="Début tardif"', dx["FFF4A26B"]), ('X="Chargement long"', dx["FF93C5FD"])])])
     act = '""'
     for lab, a in reversed(ACTIONS):
         act = f'IF(STATUT="{lab}","{a}",{act})'
@@ -647,9 +648,10 @@ GUIDE = [
      "prévue et se termine à la fin planifiée du bon VTTK (à défaut : début + durée du créneau, 2 h).", ""),
     ("Dans le créneau = fin de chargement réelle ≤ fin du créneau · Dépassement toléré = jusqu'à 20 min après · "
      "Hors créneau = plus de 20 min après. Respect du créneau = (dans le créneau + tolérés) / camions réalisés.", ""),
-    ("Cause d'un hors créneau : on compare le retard au démarrage (début réel − heure prévue) et le surplus de "
-     "chargement (temps de chargement − objectif de 35 min). Le plus grand des deux donne la cause : "
-     "« Démarrage tardif » ou « Chargement long ».", ""),
+    ("Type de dépassement d'un hors créneau (constat, pas une responsabilité) : on compare le retard du début de "
+     "chargement (début réel − heure prévue) et le surplus de durée (temps de chargement − objectif de 35 min). Le plus "
+     "grand des deux donne « Début tardif » ou « Chargement long ». Un début tardif peut venir de l'arrivée du camion "
+     "comme de la préparation : les données SAP ne permettent pas de le savoir.", ""),
     ("4. Fiabilité des mesures", "h"),
     ("Toutes les durées sont calculées avec la date ET l'heure (un chargement qui passe minuit est correct). "
      "Les heures SAP à 00:00 (non saisies) sont ignorées. La correction des décalages de 6 h de SAP est conservée.", ""),
@@ -707,8 +709,8 @@ def calc_sheet(tmp, sb):
         ("K_NonReal", "Non réalisés", f'COUNTIFS({BASE},{C("Statut créneau")},"Non réalisé")'),
         ("K_Resp", "% respect", 'IF(K_Dans+K_Tol+K_Hors=0,"",(K_Dans+K_Tol)/(K_Dans+K_Tol+K_Hors))'),
         ("K_PctHors", "% hors", 'IF(K_Dans+K_Tol+K_Hors=0,"",K_Hors/(K_Dans+K_Tol+K_Hors))'),
-        ("K_DT", "Hors : démarrage tardif", f'COUNTIFS({BASE},{C("Cause")},"Démarrage tardif")'),
-        ("K_CL", "Hors : chargement long", f'COUNTIFS({BASE},{C("Cause")},"Chargement long")'),
+        ("K_DT", "Hors : début tardif", f'COUNTIFS({BASE},{C("Type dépassement")},"Début tardif")'),
+        ("K_CL", "Hors : chargement long", f'COUNTIFS({BASE},{C("Type dépassement")},"Chargement long")'),
         ("K_NTC", "Mesures valides", f'COUNTIFS({BASE},{C("Mesure valide")},1)'),
         ("K_TC", "TC moyen (jours)", f'IFERROR(AVERAGEIFS({C("TC (min)")},{BASE},{C("Mesure valide")},1)/1440,"")'),
         ("K_TCmin", "TC moyen (min)", 'IF(K_TC="","",K_TC*1440)'),
@@ -767,8 +769,8 @@ def calc_sheet(tmp, sb):
         n[nm] = f"_Calc!$B${i}"
 
     # --- créneaux (cols D:L), rows 2..NCR+1
-    hdr = ["Créneau", "Heure", "Camions", "Dans", "Toléré", "Hors", "% respect", "Démarrage tardif", "Chargement long",
-           "TC moyen (min)", "Démarrage moyen (min)", "Cause dominante"]
+    hdr = ["Créneau", "Heure", "Camions", "Dans", "Toléré", "Hors", "% respect", "Début tardif", "Chargement long",
+           "TC moyen (min)", "Démarrage moyen (min)", "Type dominant"]
     for j, h in enumerate(hdr):
         sh.set(f"{col(4 + j)}1", h, b)
     TC_ = "TblCreneaux"
@@ -780,8 +782,8 @@ def calc_sheet(tmp, sb):
 
         def g(c):
             return f'=IF({h}="","",INDEX({TC_}[{c}],MATCH({h},{TC_}[Heure],0)))'
-        for j, c in enumerate(["Camions", "Dans le créneau", "Toléré", "Hors créneau", "% respect", "Démarrage tardif",
-                               "Chargement long", "TC moyen (min)", "Démarrage moyen (min)", "Cause dominante"]):
+        for j, c in enumerate(["Camions", "Dans le créneau", "Toléré", "Hors créneau", "% respect", "Début tardif",
+                               "Chargement long", "TC moyen (min)", "Démarrage moyen (min)", "Type dominant"]):
             sh.set(f"{col(6 + j)}{rr}", g(c))
 
     # --- semaines (cols R:Z), rows 2..NW+1 (chronological, last NW weeks with data)
@@ -847,7 +849,7 @@ def calc_sheet(tmp, sb):
 
     # --- top hors créneau (BA:BL)
     hcols = ["Date", "Créneau", "Transporteur", "Cariste", "Début prévu", "Fin créneau", "Début réel", "Fin réelle",
-             "Dépassement (min)", "Démarrage (min)", "TC (min)", "Cause"]
+             "Dépassement (min)", "Démarrage (min)", "TC (min)", "Type dépassement"]
     sh.set("BA1", "Rang", b)
     for j, c in enumerate(hcols):
         sh.set(f"{col(54 + j)}1", c, b)
@@ -974,7 +976,7 @@ def dashboard(tmp, sb, dx):
          '="objectif "&TEXT(Param_ObjRespect*100,"0")&" % · "&K_Dans&" dans le créneau + "&K_Tol&" tolérés"',
          accent=GOOD, cf=resp_cf)
     card(2, A, "HORS CRÉNEAU", "=K_Hors", INT,
-         '=IF(K_PctHors="","",TEXT(K_PctHors*100,"0")&" % des réalisés · démarrage tardif : "&K_DT&" · chargement long : "&K_CL)',
+         '=IF(K_PctHors="","",TEXT(K_PctHors*100,"0")&" % des réalisés · début tardif : "&K_DT&" · chargement long : "&K_CL)',
          accent=CRIT)
     card(3, A, "TEMPS MOYEN DE CHARGEMENT", "=K_TC", DUR,
          '="objectif "&Param_ObjTC&" min · "&K_NTC&" mesures valides"', cf=tc_cf)
@@ -1034,10 +1036,10 @@ def dashboard(tmp, sb, dx):
     CF.append((f"K43:K{42 + NW}", [(f.replace("X", "K43"), c) for f, c in p45_cf]))
 
     # --- causes by slot chart (B:L) + weekly TC chart (N:Y): rows 56-71
-    sh.block("B56:L56", "FOCUS CRÉNEAUX  —  cause des hors créneau", S["section"])
+    sh.block("B56:L56", "HORS CRÉNEAU  —  début tardif ou chargement long ?", S["section"])
     sh.block("N56:Y56", "TEMPS MOYEN DE CHARGEMENT PAR SEMAINE", S["section"])
-    sh.block("B72:Y72", '="Cause : on compare le retard au démarrage et le surplus de chargement (TC − objectif "&Param_ObjTC&'
-                        '" min) ; le plus grand des deux est retenu.  Statut « À vérifier » (exclu du respect) : début réel à plus de "&Param_EcartMax&" h de '
+    sh.block("B72:Y72", '="Début tardif = le chargement a commencé en retard (arrivée du camion ou préparation : non identifiable '
+                        'dans SAP).  Chargement long = durée au-delà de l\'objectif ("&Param_ObjTC&" min).  Statut « À vérifier » (exclu du respect) : début réel à plus de "&Param_EcartMax&" h de '
                         'l\'heure prévue ou chargement de plus de "&Param_TCMax&" min."', S["note"])
 
     # --- top caristes (B:L) / transporteurs (N:Y): rows 74-86
@@ -1078,7 +1080,7 @@ def dashboard(tmp, sb, dx):
     hdrs = [("B89:C89", "Date", "left"), ("D89", "Créneau", "center"), ("E89:F89", "Transporteur", "left"),
             ("G89:H89", "Cariste", "left"), ("I89:J89", "Fin créneau", "center"), ("K89:L89", "Début réel", "center"),
             ("M89:N89", "Fin réelle", "center"), ("O89:P89", "Dépassement", "center"), ("Q89:R89", "Démarrage", "center"),
-            ("S89:T89", "Chargement", "center"), ("U89:Y89", "Cause", "left")]
+            ("S89:T89", "Chargement", "center"), ("U89:Y89", "Type de dépassement", "left")]
     for rng, t, al in hdrs:
         sh.block(rng, t, th(al))
     for k in range(NH):
@@ -1096,7 +1098,7 @@ def dashboard(tmp, sb, dx):
         sh.block(f"Q{r}:R{r}", f'=IF({e},"",_Calc!BK{s})', td(SMIN, zebra=z))
         sh.block(f"S{r}:T{r}", f'=IF(OR({e},_Calc!BL{s}=""),"",_Calc!BL{s}/1440)', td(DUR, zebra=z))
         sh.block(f"U{r}:Y{r}", f'=IF({e},"",_Calc!BM{s})', td(align="left", zebra=z))
-    CF.append((f"U90:U{89 + NH}", [('U90="Démarrage tardif"', "FFF4A26B"), ('U90="Chargement long"', "FF93C5FD")]))
+    CF.append((f"U90:U{89 + NH}", [('U90="Début tardif"', "FFF4A26B"), ('U90="Chargement long"', "FF93C5FD")]))
 
     # --- distribution (B:L) + data quality (N:Y): rows 106-117
     sh.block("B106:L106", "TEMPS DE CHARGEMENT  —  répartition des mesures valides", S["section"])
@@ -1295,8 +1297,8 @@ def charts_drawing_slicers(tmp):
                     [("% respect", f"_Calc!$U$2:$U${w2}", GOOD[2:], False),
                      ("Objectif", f"_Calc!$V$2:$V${w2}", GREY[2:], True)], "0%", val_max=1, labels="0%"),
          (13, 41), (25, 55)),
-        (V2.bar_chart("Hors créneau par créneau : cause", f"_Calc!$D$2:$D${n2}",
-                      [("Démarrage tardif", f"_Calc!$K$2:$K${n2}", ORANGE[2:]),
+        (V2.bar_chart("Hors créneau par créneau : début tardif / chargement long", f"_Calc!$D$2:$D${n2}",
+                      [("Début tardif", f"_Calc!$K$2:$K${n2}", ORANGE[2:]),
                        ("Chargement long", f"_Calc!$L$2:$L${n2}", BLUE[2:])], "0", stacked=True),
          (1, 56), (12, 71)),
         (line_multi("Temps moyen de chargement par semaine (min)", f"_Calc!$AA$2:$AA${w2}",
