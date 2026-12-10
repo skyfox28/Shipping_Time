@@ -130,15 +130,15 @@ Private Sub AjouterSegments()
     If lo Is Nothing Then Note "Segments non créés : tableau TblCamions absent": Exit Sub
     On Error GoTo 0
     Set d = ThisWorkbook.Worksheets("Dashboard")
-    Segment lo, d, "Semaine", "Semaine", "B6", "E12", 2
-    Segment lo, d, "Date", "Date", "F6", "I12", 2
-    Segment lo, d, "Créneau", "Créneau", "J6", "N12", 3
-    Segment lo, d, "Transporteur", "Transporteur / itinéraire", "O6", "T12", 3
-    Segment lo, d, "Cariste", "Cariste", "U6", "Y12", 2
+    Segment lo, d, "Semaine", "Semaine", "B6", "E12", 2, 0
+    Segment lo, d, "Date", "Date", "F6", "I12", 2, 1
+    Segment lo, d, "Créneau", "Créneau", "J6", "N12", 3, 2
+    Segment lo, d, "Transporteur", "Transporteur / itinéraire", "O6", "T12", 3, 3
+    Segment lo, d, "Cariste", "Cariste", "U6", "Y12", 2, 4
 End Sub
 
-Private Sub Segment(lo As ListObject, d As Worksheet, champ As String, titre As String, c1 As String, c2 As String, nbCol As Long)
-    Dim sc As SlicerCache, sl As Slicer, r1 As Range, r2 As Range
+Private Sub Segment(lo As ListObject, d As Worksheet, champ As String, titre As String, c1 As String, c2 As String, nbCol As Long, idx As Long)
+    Dim sc As SlicerCache, sl As Slicer, r1 As Range, r2 As Range, nm As Variant, w2 As Worksheet
     On Error GoTo Pb
     Set r1 = d.Range(c1)
     Set r2 = d.Range(c2)
@@ -147,6 +147,14 @@ Private Sub Segment(lo As ListObject, d As Worksheet, champ As String, titre As 
     On Error Resume Next
     sl.Style = "SlicerStyleDark1"
     sl.NumberOfColumns = nbCol
+    ' mêmes segments en haut des feuilles de détail
+    For Each nm In Array("Hors_créneau", "À_vérifier")
+        Err.Clear
+        Set w2 = ThisWorkbook.Worksheets(nm)
+        Set sl = sc.Slicers.Add(w2, , , titre, w2.Range("B5").Top, w2.Range("B5").Left + idx * 150, 145, w2.Range("B5:B9").Height)
+        sl.Style = "SlicerStyleLight1"
+        If Err.Number <> 0 Then Note "Segment " & champ & " sur " & nm & " : " & Err.Description
+    Next nm
     Exit Sub
 Pb:
     Note "Segment " & champ & " : " & Err.Description
