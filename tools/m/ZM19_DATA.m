@@ -1,0 +1,26 @@
+let
+    Chemin = "P:\Distribution\LOG_MTX3\Répertoires_nominatifs\Galaad Poivey\Tool_Box\Shipping_Loading\ZM19\ZM19_DATA.xls",
+    Brut = Csv.Document(File.Contents(Chemin), [Delimiter = "#(tab)", Columns = 30, Encoding = 1200, QuoteStyle = QuoteStyle.None]),
+    Txt = (v as any) as text => if v = null then "" else Text.Trim(Text.From(v)),
+    Lignes = List.Transform(Table.ToRows(Brut), (r) => List.Transform(r, Txt)),
+    PosEnt = List.PositionOf(List.Transform(Lignes, (r) => List.Contains(r, "Document") and List.Contains(r, "Exp")), true),
+    Ent = Lignes{PosEnt},
+    iUM = List.PositionOf(Ent, "Uté stckage"),
+    iTyp = List.PositionOf(Ent, "Typ Pal"),
+    iDoc = List.PositionOf(Ent, "Document"),
+    iExp = List.PositionOf(Ent, "Exp"),
+    iDat = List.PositionOf(Ent, "Date"),
+    iNom = List.PositionOf(Ent, "Nom 1"),
+    Val = (r as list, i as number) as text => if i < 0 then "" else r{i},
+    Donnees = List.Skip(Lignes, PosEnt + 1),
+    Utiles = List.Select(Donnees, (r) => r{iDoc} <> "" and Text.Select(r{iDoc}, {"0".."9"}) = r{iDoc}),
+    Rows = List.Transform(Utiles, (r) => {Val(r, iUM), Val(r, iTyp), r{iDoc}, Val(r, iExp), Val(r, iDat), Val(r, iNom)}),
+    T = Table.FromRows(Rows, {"UM", "Code palette", "Livraison", "N° transport", "DateTxt", "Destinataire"}),
+    D = Table.AddColumn(T, "Date", each try #date(Number.From(Text.End([DateTxt], 4)),
+            Number.From(Text.Middle([DateTxt], 3, 2)), Number.From(Text.Start([DateTxt], 2))) otherwise null, type nullable date),
+    S = Table.SelectColumns(D, {"UM", "Code palette", "Livraison", "N° transport", "Date", "Destinataire"}),
+    U = Table.Distinct(S, {"UM", "Livraison"}),
+    R = Table.TransformColumnTypes(U, {{"UM", type text}, {"Code palette", type text}, {"Livraison", type text},
+            {"N° transport", type text}, {"Destinataire", type text}})
+in
+    R

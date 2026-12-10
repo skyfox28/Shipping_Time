@@ -1,7 +1,7 @@
 """Shipping Loading dashboard, version 3 (Power Query based).
 
 Usage:
-    python tools/build_dashboard_v3.py <source.xlsx> <output.xlsx>
+    python tools/build_dashboard_v3.py <source.xlsx> <output.xlsx> [ZM19_DATA.xls]
 
 <source.xlsx> is the workbook that holds the LIKP_DATA / VTTK_DATA Power Query
 tables (Excel's own file, with the DataMashup). The output keeps those two
@@ -69,8 +69,10 @@ SHEETS = [
     ("CaristeStats", "sheet5.xml", None),
     ("TransporteurStats", "sheet6.xml", None),
     ("Exclusions", "sheet8.xml", None),
+    ("Codes_Palettes", "sheet13.xml", None),
     ("LIKP_DATA", "sheet9.xml", None),
     ("VTTK_DATA", "sheet10.xml", None),
+    ("ZM19_DATA", "sheet14.xml", None),
     ("_Calc", "sheet12.xml", "hidden"),
 ]
 IDX = {n: i for i, (n, _, _) in enumerate(SHEETS)}
@@ -151,7 +153,7 @@ def add_dxfs(sb, colors):
 # table-like references (Tbl[[#This Row],[Col]] / Tbl[Col]); resolve() turns
 # them into INDEX(col,ROW()) / whole-column references, which survive the
 # cells Excel inserts when a query table grows.
-CAP = {"TblCamions": 5000, "TblCreneaux": 40, "TblSemaines": 260, "TblCaristes": 150, "TblTransporteurs": 150}
+CAP = {"TblCamions": 5000, "TblCreneaux": 40, "TblSemaines": 260, "TblCaristes": 150, "TblTransporteurs": 150, "TblZM19": 15000}
 PSEUDO = {}   # table -> (sheet, {column: letter}, last row)
 
 THIS_RE = re.compile(r"(Tbl\w+)\[\[#This Row\],\[([^\]]+)\]\]")
@@ -227,7 +229,7 @@ def table_styles(sb):
     k = {}
     k["head"] = sb.xf(10, True, color="FFFFFFFF", fill="FF1F4E79", halign="center", wrap=True)
     for name, fmt in [("txt", "General"), ("date", DATE), ("dtm", DTM), ("int", "0"), ("min", MIN),
-                      ("smin", SMIN2), ("pct", PCT), ("flag", "0")]:
+                      ("smin", SMIN2), ("pct", PCT), ("flag", "0"), ("min1", '0.0" min"'), ("dec1", "0.0")]:
         k[name] = sb.xf(10, color=BLACK, fmt=fmt, halign=None if name == "txt" else "center")
     k["chead"] = sb.xf(10, True, color="FFFFFFFF", fill="FF6B7280", halign="center", wrap=True)
     k["grey"] = sb.xf(9, color="FF9CA3AF", fmt="0.00000", halign="center")
@@ -249,6 +251,7 @@ def camions_sheet(tmp, sb, cam):
                                   f'ROUND(({r("Sortie marchandise")}-{r("Fin réelle")})*1440,0),"")'),
         ("Process (min)", f'IF(AND(ISNUMBER({r("Début réel")}),ISNUMBER({r("Sortie marchandise")})),'
                           f'ROUND(({r("Sortie marchandise")}-{r("Début réel")})*1440,0),"")'),
+        ("Min / palette", f'IF(AND({r("Mesure valide")}=1,N({r("Palettes")})>0),ROUND({r("TC (min)")}/{r("Palettes")},1),"")'),
         ("Exclu", f'IF(COUNTIF(Exclusions_Input[ExclKey],{r("Transporteur")}&"|"&ROUND(MOD({r("Début prévu")},1)*86400,0))>0,1,0)'),
         ("Statut créneau", f'IF({r("Exclu")}=1,"Exclu",IF(NOT(ISNUMBER({r("Fin réelle")})),"Non réalisé",'
                            f'IF(OR({r("Écart OK")}=0,N({r("TC (min)")})>Param_TCMax),"À vérifier",IF({r("Dépassement (min)")}<=0,"Dans le créneau",'
@@ -272,14 +275,14 @@ def camions_sheet(tmp, sb, cam):
           "Fin créneau": k["dtm"], "TC (min)": k["min"], "Mesure valide": k["flag"], "Démarrage (min)": k["smin"],
           "Écart OK": k["flag"], "Dépassement (min)": k["smin"], "Fin vers sortie (min)": k["smin"],
           "Process (min)": k["min"], "Exclu": k["flag"], "Rang hors": k["grey"], "Visible": k["flag"],
-          "Semaine": k["txt"], "Créneau": k["txt"]}
+          "Semaine": k["txt"], "Créneau": k["txt"], "Palettes": k["int"], "Min / palette": k["min1"]}
     w = {"Clé": 24, "Date": 11, "Semaine": 10, "Lundi": 11, "Transporteur": 13, "Créneau": 9, "Heure créneau": 8,
          "Début prévu": 15, "Fin prévue VTTK": 15, "Début réel": 15, "Fin réelle": 15, "Début transport": 15,
          "Sortie marchandise": 15, "Cariste": 12, "Nb livraisons": 9, "Nb bons VTTK": 9, "Nb colis": 8,
          "N° transports": 24, "Source": 12, "Fin créneau": 15, "TC (min)": 9, "Mesure valide": 8,
          "Démarrage (min)": 11, "Écart OK": 7, "Dépassement (min)": 11, "Fin vers sortie (min)": 11,
          "Process (min)": 9, "Exclu": 6, "Statut créneau": 18, "Cause": 16, "Statut données": 22, "Rang hors": 8,
-         "Visible": 7}
+         "Visible": 7, "Palettes": 9, "Min / palette": 9}
     rows = cam[PQ.CAMIONS_COLS].astype(object).where(cam[PQ.CAMIONS_COLS].notna(), None).values.tolist()
     return query_table_parts(tmp, sb, part="sheet2.xml", sheet="Camions", table_no=10, table_id=10, tname=CAM, qt_no=3, conn_id=3,
                              qname="Camions_PQ", data=(PQ.CAMIONS_COLS, rows), calc=calc, styles=st, widths=w,
@@ -304,13 +307,17 @@ def creneau_sheet(tmp, sb, values):
         ("Chargement long", f'COUNTIFS({by},{C("Cause")},"Chargement long")'),
         ("Cause dominante", f'IF({r("Hors créneau")}=0,"—",IF({r("Démarrage tardif")}>={r("Chargement long")},'
                             f'"Démarrage tardif","Chargement long"))'),
+        ("Palettes", f'SUMIFS({C("Palettes")},{by})'),
+        ("Pal. / camion", f'IFERROR(AVERAGEIFS({C("Palettes")},{by},{C("Palettes")},">0"),"")'),
+        ("Min / palette", f'IFERROR(SUMIFS({C("TC (min)")},{by},{C("Mesure valide")},1,{C("Palettes")},">0")'
+                          f'/SUMIFS({C("Palettes")},{by},{C("Mesure valide")},1,{C("Palettes")},">0"),"")'),
         ("Ordre", f'IF({r("Camions")}>0,{r("Heure")},"")'),
     ]
     k = table_styles(sb)
     st = {"Heure": k["int"], "Créneau": k["txt"], "Camions": k["int"], "Dans le créneau": k["int"], "Toléré": k["int"],
           "Hors créneau": k["int"], "% respect": k["pct"], "TC moyen (min)": k["min"],
           "Démarrage moyen (min)": k["smin"], "Démarrage tardif": k["int"], "Chargement long": k["int"],
-          "Ordre": k["int"]}
+          "Ordre": k["int"], "Palettes": k["int"], "Pal. / camion": k["dec1"], "Min / palette": k["min1"]}
     w = {"Cause dominante": 18, "Démarrage moyen (min)": 13}
     return query_table_parts(tmp, sb, part="sheet3.xml", sheet="CreneauStats", table_no=11, table_id=11, tname=T, qt_no=4, conn_id=4,
                              qname="Liste_Creneaux", data=(["Heure"], values), calc=calc, styles=st, widths=w,
@@ -332,12 +339,16 @@ def semaine_sheet(tmp, sb, values):
         ("% < seuil", f'IFERROR(COUNTIFS({by},{C("Mesure valide")},1,{C("TC (min)")},"<"&Param_SeuilTC)'
                       f'/COUNTIFS({by},{C("Mesure valide")},1),"")'),
         ("Démarrage moyen (min)", f'IFERROR(AVERAGEIFS({C("Démarrage (min)")},{by},{C("Écart OK")},1),"")'),
+        ("Palettes", f'SUMIFS({C("Palettes")},{by})'),
+        ("Pal. / camion", f'IFERROR(AVERAGEIFS({C("Palettes")},{by},{C("Palettes")},">0"),"")'),
+        ("Min / palette", f'IFERROR(SUMIFS({C("TC (min)")},{by},{C("Mesure valide")},1,{C("Palettes")},">0")'
+                          f'/SUMIFS({C("Palettes")},{by},{C("Mesure valide")},1,{C("Palettes")},">0"),"")'),
         ("Ordre", f'IF({r("Camions")}>0,{r("Lundi")},"")'),
     ]
     k = table_styles(sb)
     st = {"Semaine": k["txt"], "Lundi": k["date"], "Camions": k["int"], "Dans le créneau": k["int"], "Toléré": k["int"],
           "Hors créneau": k["int"], "% respect": k["pct"], "TC moyen (min)": k["min"], "% < seuil": k["pct"],
-          "Démarrage moyen (min)": k["smin"], "Ordre": k["date"]}
+          "Démarrage moyen (min)": k["smin"], "Ordre": k["date"], "Palettes": k["int"], "Pal. / camion": k["dec1"], "Min / palette": k["min1"]}
     return query_table_parts(tmp, sb, part="sheet4.xml", sheet="SemaineStats", table_no=12, table_id=12, tname=T, qt_no=5, conn_id=5,
                              qname="Liste_Semaines", data=(["Semaine", "Lundi"], values), calc=calc, styles=st,
                              widths={"Démarrage moyen (min)": 13}, tab="FF0AAC23", hstyle=k["head"], cstyle=k["chead"])
@@ -356,16 +367,83 @@ def people_sheet(tmp, sb, values, *, who, T, part, sheet, table_no, qt_no, conn_
         ("% respect", f'IFERROR(1-{r("Hors créneau")}/(COUNTIFS({by},{C("Statut créneau")},"Dans le créneau")'
                       f'+COUNTIFS({by},{C("Statut créneau")},"Dépassement toléré")+{r("Hors créneau")}),"")'),
         ("Mesures à vérifier", f'COUNTIFS({by},{C("Mesure valide")},0)'),
+        ("Palettes", f'SUMIFS({C("Palettes")},{by})'),
+        ("Pal. / camion", f'IFERROR(AVERAGEIFS({C("Palettes")},{by},{C("Palettes")},">0"),"")'),
+        ("Min / palette", f'IFERROR(SUMIFS({C("TC (min)")},{by},{C("Mesure valide")},1,{C("Palettes")},">0")'
+                          f'/SUMIFS({C("Palettes")},{by},{C("Mesure valide")},1,{C("Palettes")},">0"),"")'),
         ("Rang", f'IF({r("Camions")}>0,{r("Camions")}+(10000-ROW())/100000,"")'),
     ]
     k = table_styles(sb)
     st = {who: k["txt"], "Camions": k["int"], "TC moyen (min)": k["min"], "% < seuil": k["pct"],
           "Démarrage moyen (min)": k["smin"], "Hors créneau": k["int"], "% respect": k["pct"],
-          "Mesures à vérifier": k["int"], "Rang": k["grey"]}
+          "Mesures à vérifier": k["int"], "Rang": k["grey"], "Palettes": k["int"], "Pal. / camion": k["dec1"], "Min / palette": k["min1"]}
     return query_table_parts(tmp, sb, part=part, sheet=sheet, table_no=table_no, table_id=table_no, tname=T, qt_no=qt_no,
                              conn_id=conn_id, qname=qname, data=([who], values), calc=calc, styles=st,
                              widths={who: 16, "Démarrage moyen (min)": 13, "Mesures à vérifier": 11},
                              tab="FF6A4CE2", hstyle=k["head"], cstyle=k["chead"])
+
+
+def zm19_sheet(tmp, sb, zm):
+    T = "TblZM19"
+    r = lambda c: this(T, c)  # noqa: E731
+    m = f'MATCH({r("Code palette")},CodesPalettes[Code],0)'
+    calc = [("Nb palettes", f'IFERROR(INDEX(CodesPalettes[Nb palettes],{m}),1)'),
+            ("Code connu", f'IF(ISNUMBER({m}),1,0)')]
+    k = table_styles(sb)
+    st = {"Date": k["date"], "Nb palettes": k["int"], "Code connu": k["flag"]}
+    w = {"UM": 13, "Code palette": 10, "Livraison": 12, "N° transport": 13, "Date": 11, "Destinataire": 34,
+         "Nb palettes": 9, "Code connu": 8}
+    rows = zm[PQ.ZM19_COLS].astype(object).where(zm[PQ.ZM19_COLS].notna(), None).values.tolist()
+    return query_table_parts(tmp, sb, part="sheet14.xml", sheet="ZM19_DATA", tname=T, data=(PQ.ZM19_COLS, rows),
+                             calc=calc, styles=st, widths=w, tab="FFE76624", hstyle=k["head"], cstyle=k["chead"])
+
+
+def codes_sheet(tmp, sb):
+    """Editable table CodesPalettes (read by the Power Query Codes_Palettes)."""
+    sh = Sheet()
+    t = sb.xf(16, True, color="FF1F4E79")
+    s_ = sb.xf(10, italic=True, color="FF6B7280")
+    h = sb.xf(10, True, color="FFFFFFFF", fill="FF1F4E79", halign="center", wrap=True)
+    code = sb.xf(10, True, color=BLACK, fill="FFFEF3C7", halign="center", fmt="@")
+    txt = sb.xf(10, color=BLACK)
+    num = sb.xf(10, True, color=BLACK, fill="FFFEF3C7", halign="center", fmt="0")
+    cnt = sb.xf(10, color="FF6B7280", halign="center", fmt="0")
+    sh.set("B2", "Codes supports (ZM19) → nombre de palettes", t)
+    sh.set("B3", "Une ligne ZM19 = une unité de manutention. Son code support (Typ Pal) donne le nombre de palettes "
+                 "ci-dessous (ex. FE025 = 1 palette Europe, FE050 = 2, FA000 = sans support = 0). Code absent de la "
+                 "liste = 1 palette. Ajoutez / corrigez les lignes jaunes puis Données > Actualiser tout.", s_)
+    hdr = ["Code", "Description", "Nb palettes", "Site / commentaire", "UM dans ZM19"]
+    for j, x in enumerate(hdr):
+        sh.set(f"{col(2 + j)}5", x, h)
+    n = len(PQ.CODES_PALETTES)
+    for i, (c, d, nb, site) in enumerate(PQ.CODES_PALETTES, 6):
+        sh.set(f"B{i}", c, code)
+        sh.set(f"C{i}", d, txt)
+        sh.set(f"D{i}", nb, num)
+        sh.set(f"E{i}", site, txt)
+        sh.set(f"F{i}", "=COUNTIF(TblZM19[Code palette],CodesPalettes[[#This Row],[Code]])", cnt)
+    last = 5 + n
+    sh.set(f"H5", "UM au code inconnu", h)
+    sh.set(f"H6", "=K_ZInc", sb.xf(14, True, color="FFDC3C3D", halign="center", fmt="0"))
+    sh.set(f"H7", "comptées 1 palette chacune — ajoutez leur code dans le tableau", sb.xf(9, italic=True,
+                                                                                         color="FF6B7280", wrap=True))
+    sh.heights[3] = 44
+    sh.heights[7] = 40
+    tail = '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>'
+    xml = V2.simple_sheet_xml(sh, "FFE76624", {1: 2, 2: 10, 3: 30, 4: 11, 5: 24, 6: 12, 7: 3, 8: 22},
+                              freeze_row=False, extra_tail=tail)
+    (tmp / "xl" / "worksheets" / "sheet13.xml").write_text(xml, encoding="utf-8")
+    (tmp / "xl" / "worksheets" / "_rels" / "sheet13.xml.rels").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/'
+        'package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/'
+        '2006/relationships/table" Target="../tables/table6.xml"/></Relationships>', encoding="utf-8")
+    cols = "".join(f'<tableColumn id="{j}" name="{escape(x)}"/>' for j, x in enumerate(hdr, 1))
+    (tmp / "xl" / "tables" / "table6.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/'
+        f'spreadsheetml/2006/main" id="20" name="CodesPalettes" displayName="CodesPalettes" ref="B5:F{last}" '
+        f'totalsRowShown="0"><autoFilter ref="B5:F{last}"/><tableColumns count="{len(hdr)}">{cols}</tableColumns>'
+        '<tableStyleInfo name="TableStyleLight9" showFirstColumn="0" showLastColumn="0" showRowStripes="1" '
+        'showColumnStripes="0"/></table>', encoding="utf-8")
 
 
 def params_sheet(tmp, sb):
@@ -409,12 +487,17 @@ GUIDE = [
     ("Tant que l'installation n'est pas faite, le tableau de bord affiche les chiffres déjà calculés, mais sans "
      "segments et sans mise à jour de l'onglet Camions.", ""),
     ("1. Mettre à jour les données", "h"),
-    ("Déposez les exports SAP à jour (mêmes noms de fichiers) dans les dossiers LIKP et VTTK de Shipping_Loading, "
+    ("Déposez les exports SAP à jour (mêmes noms de fichiers) dans les dossiers LIKP, VTTK et ZM19 de Shipping_Loading "
+     "(ZM19 : export « feuille de calcul » enregistré sous ZM19_DATA.xls), "
      "puis ouvrez ce classeur : les requêtes s'actualisent automatiquement à l'ouverture. "
      "Pour forcer une mise à jour : Données > Actualiser tout (Ctrl+Alt+F5).", ""),
     ("Si Excel demande les « niveaux de confidentialité » : choisissez « Organisationnel » pour les deux fichiers "
      "(ou cochez « Ignorer les niveaux de confidentialité »). C'est demandé une seule fois.", ""),
-    ("Chaîne de calcul : LIKP_DATA + VTTK_DATA (fichiers SAP) → requête Camions_PQ (un camion par ligne, date et "
+    ("Palettes : chaque ligne ZM19 est une unité de manutention ; son code support (FE025 = 1 palette Europe, "
+     "FE050 = 2, FA000 = 0…) donne le nombre de palettes (onglet Codes_Palettes, modifiable). Elle est rattachée "
+     "au camion par le n° de transport (VTTK) et, à défaut, par le n° de livraison (LIKP). Min / palette = temps "
+     "de chargement ÷ palettes (mesures valides seulement).", ""),
+    ("Chaîne de calcul : LIKP_DATA + VTTK_DATA + ZM19_DATA (fichiers SAP) → requête Camions_PQ (un camion par ligne, date et "
      "heure complètes) → onglet Camions → tableaux de stats → Dashboard. Aucune limite de lignes.", ""),
     ("2. Le tableau de bord", "h"),
     ("Les segments (Semaine, Date, Créneau, Transporteur, Cariste) filtrent tout le tableau de bord. "
@@ -445,7 +528,9 @@ GUIDE = [
     ("Camions : une ligne par camion (requête) + colonnes de calcul. CreneauStats, SemaineStats, CaristeStats, "
      "TransporteurStats : indicateurs par axe, ils suivent les segments du Dashboard.", ""),
     ("Exclusions : créneaux à ignorer (itinéraire + heure prévue) — ils sont retirés de tous les indicateurs.", ""),
-    ("LIKP_DATA / VTTK_DATA : données brutes chargées par Power Query — ne pas modifier à la main.", ""),
+    ("Codes_Palettes : correspondance code support → nombre de palettes (cellules jaunes) et nombre d'UM ZM19 "
+     "dont le code est inconnu.", ""),
+    ("LIKP_DATA / VTTK_DATA / ZM19_DATA : données brutes chargées par Power Query — ne pas modifier à la main.", ""),
     ("Requêtes (Données > Requêtes et connexions) : LIKP_DATA et VTTK_DATA lisent les fichiers ; Camions_PQ et "
      "les listes en découlent. Pour changer de dossier, modifiez la source de LIKP_DATA / VTTK_DATA uniquement.", ""),
 ]
@@ -510,6 +595,13 @@ def calc_sheet(tmp, sb):
         ("K_NL", "Lignes LIKP", "ROWS(LIKP_DATA[Livraison])"),
         ("K_NV", "Lignes VTTK", "ROWS(VTTK_DATA[Nº du transport])"),
         ("K_NCam", "Camions (toutes données)", f"COUNTA({C('Clé')})-1"),
+        ("K_Pal", "Palettes chargées", f'SUMIFS({C("Palettes")},{BASE})'),
+        ("K_NPal", "Camions avec palettes (ZM19)", f'COUNTIFS({BASE},{C("Palettes")},">0")'),
+        ("K_PalCam", "Palettes / camion", 'IF(K_NPal=0,"",K_Pal/K_NPal)'),
+        ("K_MinPal", "Minutes / palette", f'IFERROR(SUMIFS({C("TC (min)")},{BASE},{C("Mesure valide")},1,{C("Palettes")},">0")'
+                                          f'/SUMIFS({C("Palettes")},{BASE},{C("Mesure valide")},1,{C("Palettes")},">0"),"")'),
+        ("K_NZ", "UM ZM19", 'COUNTA(TblZM19[UM])-1'),
+        ("K_ZInc", "UM ZM19 au code inconnu", 'COUNTIFS(TblZM19[Code connu],0)'),
         ("K_LastW", "Dernière semaine (lundi)", f'_xlfn.MAXIFS({C("Lundi")},{C("Visible")},1,{C("Fin réelle")},">0")'),
         ("K_W", "Dernière semaine (libellé)", 'IFERROR(INDEX(TblSemaines[Semaine],MATCH(K_LastW,TblSemaines[Lundi],0)),"—")'),
         ("K_WResp", "Respect dernière semaine", 'IFERROR(INDEX(TblSemaines[% respect],MATCH(K_LastW,TblSemaines[Lundi],0)),"")'),
@@ -595,8 +687,9 @@ def calc_sheet(tmp, sb):
             sh.set(f"{col(c0)}{rr}", f'=IFERROR(LARGE({T}[Rang],{k + 1}),"")')
             for j, c in enumerate([who] + cols_):
                 sh.set(f"{col(c0 + 1 + j)}{rr}", f'=IF({key}="","",INDEX({T}[{c}],MATCH({key},{T}[Rang],0)))')
-    top(36, "TblCaristes", "Cariste", ["Camions", "TC moyen (min)", "% < seuil", "% respect", "Hors créneau"])
-    top(44, "TblTransporteurs", "Transporteur", ["Camions", "TC moyen (min)", "Démarrage moyen (min)", "% respect",
+    top(36, "TblCaristes", "Cariste", ["Camions", "TC moyen (min)", "% < seuil", "% respect", "Hors créneau",
+                                       "Palettes", "Min / palette"])
+    top(46, "TblTransporteurs", "Transporteur", ["Camions", "TC moyen (min)", "Démarrage moyen (min)", "% respect",
                                                  "Hors créneau"])
 
     # --- top hors créneau (BA:BL)
@@ -667,7 +760,7 @@ def dashboard(tmp, sb, dx):
     sh.block("B2:P2", "Shipping Loading — Tableau de bord des chargements", S["title"])
     sh.block("Q2:Y2", f'=IF(ISNUMBER(K_DataMax),"Données jusqu\'au "&{date_txt("K_DataMax")}&" "&TEXT(K_DataMax,"hh:mm"),"")',
              S["right"])
-    sh.block("B3:P3", '=K_NL&" livraisons LIKP  ·  "&K_NV&" bons VTTK  ·  "&K_NCam&" camions"', S["sub"])
+    sh.block("B3:P3", '=K_NL&" livraisons LIKP  ·  "&K_NV&" bons VTTK  ·  "&K_NZ&" UM ZM19  ·  "&K_NCam&" camions"', S["sub"])
     sh.block("Q3:Y3", "Actualisation automatique à l'ouverture  ·  Données > Actualiser tout", S["right_i"])
     sh.block("B4:Y4", '="Sélection   ·   "&IF(ISNUMBER(K_Dmin),IF(K_Dmin=K_Dmax,' + date_txt("K_Dmin") + ',' + dm("K_Dmin")
              + '&" → "&' + date_txt("K_Dmax") + '),"aucune donnée")&"   ·   "&K_Plan&" camions planifiés   ·   "'
@@ -715,8 +808,11 @@ def dashboard(tmp, sb, dx):
          'IF(K_WResp="","",TEXT((K_WResp-K_W1Resp)*100,"+0;-0;0"))&" pts)")', accent=GOOD, size=18, cf=resp_cf)
     card(1, B, "CHARGEMENTS RAPIDES", "=K_Pct45", PCT,
          '="part des chargements < "&Param_SeuilTC&" min · objectif "&TEXT(Param_ObjPct45*100,"0")&" %"', size=18, cf=p45_cf)
-    card(2, B, "FIN CHARGEMENT → SORTIE", "=K_FS", DUR, "moyenne : fin de chargement → sortie marchandise", size=18)
-    card(3, B, "PROCESS TOTAL", "=K_Proc", DUR, "début chargement → sortie march.", size=18)
+    card(2, B, "PALETTES CHARGÉES", "=K_Pal", INT,
+         '=IF(K_NPal=0,"aucune donnée ZM19 sur la sélection",TEXT(K_PalCam,"0.0")&" pal./camion · "&IF(K_MinPal="","—",'
+         'TEXT(K_MinPal,"0.0")&" min/palette")&" · "&K_NPal&" camions")', accent=ORANGE, size=18)
+    card(3, B, "PROCESS TOTAL", "=K_Proc", DUR,
+         '="début chargement → sortie march. · fin → sortie : "&IF(ISNUMBER(K_FS),TEXT(K_FS*1440,"0")&" min","—")', size=18)
     card(4, B, "SAISIES À VÉRIFIER", "=K_Verif", INT,
          '="dont "&K_MesInv&" durées hors "&Param_TCMin&" min – "&Param_TCMax&" min · détail : onglet Camions"', accent=WARN, size=18)
 
@@ -772,7 +868,8 @@ def dashboard(tmp, sb, dx):
     # --- top caristes (B:L) / transporteurs (N:Y): rows 74-86
     sh.block("B74:L74", f"CARISTES  —  top {NK} par nombre de camions", S["section"])
     sh.block("N74:Y74", f"TRANSPORTEURS  —  top {NK} par nombre de camions", S["section"])
-    for rng, t, al in [("B75:D75", "Cariste", "left"), ("E75:F75", "Camions", "center"), ("G75:H75", "TC moyen", "center"),
+    for rng, t, al in [("B75:C75", "Cariste", "left"), ("D75", "Camions", "center"), ("E75", "Pal.", "center"),
+                       ("F75:G75", "TC moyen", "center"), ("H75", "Min/pal", "center"),
                        ("I75:J75", "Rapides", "center"), ("K75:L75", "% respect", "center"),
                        ("N75:P75", "Transporteur", "left"), ("Q75:R75", "Camions", "center"),
                        ("S75:T75", "TC moyen", "center"), ("U75:V75", "Démarrage", "center"),
@@ -781,20 +878,22 @@ def dashboard(tmp, sb, dx):
     for k in range(NK):
         r, s = 76 + k, k + 2
         z = k % 2 == 1
-        sh.block(f"B{r}:D{r}", f"=_Calc!AK{s}", td(align="left", zebra=z, bold=True))
-        sh.block(f"E{r}:F{r}", f"=_Calc!AL{s}", td(INT, zebra=z))
-        sh.block(f"G{r}:H{r}", f'=IF(N(_Calc!AM{s})=0,"",_Calc!AM{s}/1440)', td(DUR, zebra=z))
+        sh.block(f"B{r}:C{r}", f"=_Calc!AK{s}", td(align="left", zebra=z, bold=True))
+        sh.block(f"D{r}", f"=_Calc!AL{s}", td(INT, zebra=z))
+        sh.block(f"E{r}", f'=IF(N(_Calc!AQ{s})=0,"",_Calc!AQ{s})', td(INT, zebra=z))
+        sh.block(f"F{r}:G{r}", f'=IF(N(_Calc!AM{s})=0,"",_Calc!AM{s}/1440)', td(DUR, zebra=z))
+        sh.block(f"H{r}", f'=IF(N(_Calc!AR{s})=0,"",_Calc!AR{s})', td('0.0', zebra=z))
         sh.block(f"I{r}:J{r}", f"=_Calc!AN{s}", td(PCT, zebra=z))
         sh.block(f"K{r}:L{r}", f"=_Calc!AO{s}", td(PCT, zebra=z, bold=True))
-        sh.block(f"N{r}:P{r}", f"=_Calc!AS{s}", td(align="left", zebra=z, bold=True))
-        sh.block(f"Q{r}:R{r}", f"=_Calc!AT{s}", td(INT, zebra=z))
-        sh.block(f"S{r}:T{r}", f'=IF(N(_Calc!AU{s})=0,"",_Calc!AU{s}/1440)', td(DUR, zebra=z))
-        sh.block(f"U{r}:V{r}", f"=_Calc!AV{s}", td(SMIN, zebra=z))
-        sh.block(f"W{r}:X{r}", f"=_Calc!AW{s}", td(PCT, zebra=z, bold=True))
-        sh.block(f"Y{r}", f"=_Calc!AX{s}", td(INT, zebra=z, color="FFFCA5A5"))
+        sh.block(f"N{r}:P{r}", f"=_Calc!AU{s}", td(align="left", zebra=z, bold=True))
+        sh.block(f"Q{r}:R{r}", f"=_Calc!AV{s}", td(INT, zebra=z))
+        sh.block(f"S{r}:T{r}", f'=IF(N(_Calc!AW{s})=0,"",_Calc!AW{s}/1440)', td(DUR, zebra=z))
+        sh.block(f"U{r}:V{r}", f"=_Calc!AX{s}", td(SMIN, zebra=z))
+        sh.block(f"W{r}:X{r}", f"=_Calc!AY{s}", td(PCT, zebra=z, bold=True))
+        sh.block(f"Y{r}", f"=_Calc!AZ{s}", td(INT, zebra=z, color="FFFCA5A5"))
     for rng, x in [(f"K76:K{75 + NK}", "K76"), (f"W76:W{75 + NK}", "W76")]:
         CF.append((rng, [(f.replace("X", x), c) for f, c in resp_cf]))
-    for rng, x in [(f"G76:G{75 + NK}", "G76"), (f"S76:S{75 + NK}", "S76")]:
+    for rng, x in [(f"F76:F{75 + NK}", "F76"), (f"S76:S{75 + NK}", "S76")]:
         CF.append((rng, [(f.replace("X", x), c) for f, c in tc_cf]))
     CF.append((f"I76:I{75 + NK}", [(f.replace("X", "I76"), c) for f, c in p45_cf]))
 
@@ -1066,7 +1165,9 @@ def vba_str(text):
 
 
 def vba_installer():
-    queries = [("Camions_PQ", PQ.M_CAMIONS, "Camions", CAM, len(PQ.CAMIONS_COLS)),
+    queries = [("Codes_Palettes", PQ.M_CODES, None, None, 0),
+               ("ZM19_DATA", PQ.M_ZM19, "ZM19_DATA", "TblZM19", len(PQ.ZM19_COLS)),
+               ("Camions_PQ", PQ.M_CAMIONS, "Camions", CAM, len(PQ.CAMIONS_COLS)),
                ("Liste_Creneaux", PQ.QUERIES["Liste_Creneaux"][0], "CreneauStats", "TblCreneaux", 1),
                ("Liste_Semaines", PQ.QUERIES["Liste_Semaines"][0], "SemaineStats", "TblSemaines", 2),
                ("Liste_Caristes", PQ.QUERIES["Liste_Caristes"][0], "CaristeStats", "TblCaristes", 1),
@@ -1080,7 +1181,7 @@ def vba_installer():
         "' ===========================================================================",
         "' Shipping Loading - installation des requêtes Power Query (à lancer une fois)",
         "' Alt+F11 > Insertion > Module > coller ce texte > F5 (ou Exécuter > Exécuter Sub)",
-        "' Version 2 : indique l'étape en cas de problème et continue quand c'est possible.",
+        "' Version 3 : ajoute ZM19_DATA (palettes) et la table des codes supports.",
         "' ===========================================================================",
         "Option Explicit",
         "Private Etape As String",
@@ -1102,6 +1203,8 @@ def vba_installer():
     for q, _m, *_ in queries:
         body.append(f'    AjouterRequete "{q}", M_{q}()')
     for q, _m, sheet, tname, n in queries:
+        if sheet is None:
+            continue   # connection only
         body.append(f'    ChargerTable "{q}", "{sheet}", "{tname}", {n}')
     body += [
         "    AjouterSegments",
@@ -1174,7 +1277,7 @@ def vba_installer():
         "    lo.QueryTable.RefreshOnFileOpen = True",
         "    Err.Clear",
         "    On Error GoTo Pb",
-        "    Etape = \"actualisation de la requête \" & q & \" (lecture des fichiers LIKP / VTTK)\"",
+        "    Etape = \"actualisation de la requête \" & q & \" (lecture des fichiers LIKP / VTTK / ZM19)\"",
         "    lo.QueryTable.Refresh BackgroundQuery:=False",
         "    Etape = \"nom du tableau \" & nomTable",
         "    lo.Name = nomTable",
@@ -1224,14 +1327,15 @@ def vba_installer():
 
 
 # ================================================================ main
-def main(src, dst):
+def main(src, dst, zm_path=None):
     work = Path(tempfile.mkdtemp())
     tmp = work / "x"
     with zipfile.ZipFile(src) as z:
         z.extractall(tmp)
     likp = pd.read_excel(src, sheet_name="LIKP_DATA")
     vttk = pd.read_excel(src, sheet_name="VTTK_DATA")
-    cam = PQ.camions(likp, vttk)
+    zm = PQ.zm19(zm_path) if zm_path else pd.DataFrame(columns=PQ.ZM19_COLS)
+    cam = PQ.camions(likp, vttk, zm)
     lists = PQ.lists(cam)
 
     # --- drop everything that is rebuilt
@@ -1269,12 +1373,15 @@ def main(src, dst):
     rng["TransporteurStats"] = people_sheet(tmp, sb, lists["Liste_Transporteurs"], who="Transporteur",
                                             T="TblTransporteurs", part="sheet6.xml", sheet="TransporteurStats", table_no=14, qt_no=7, conn_id=7,
                                             qname="Liste_Transporteurs")
+    rng["ZM19_DATA"] = zm19_sheet(tmp, sb, zm)
+    codes_sheet(tmp, sb)
     knames = calc_sheet(tmp, sb)
     guide_sheet(tmp, sb)
     last_row = dashboard(tmp, sb, dx)
     sb.save()
     ct_charts, seg_names = charts_drawing_slicers(tmp)
-    for pp in ("sheet1.xml", "sheet2.xml", "sheet3.xml", "sheet4.xml", "sheet5.xml", "sheet6.xml", "sheet12.xml"):
+    for pp in ("sheet1.xml", "sheet2.xml", "sheet3.xml", "sheet4.xml", "sheet5.xml", "sheet6.xml", "sheet12.xml",
+               "sheet13.xml", "sheet14.xml"):
         f = ws / pp
         f.write_text(resolve_sheet_xml(f.read_text(encoding="utf-8")), encoding="utf-8")
 
@@ -1322,7 +1429,7 @@ def main(src, dst):
     W = "application/vnd.openxmlformats-officedocument."
     ov = [("/xl/workbook.xml", W + "spreadsheetml.sheet.main+xml")]
     ov += [(f"/xl/worksheets/{pp}", W + "spreadsheetml.worksheet+xml") for _n, pp, _s in SHEETS]
-    ov += [(f"/xl/tables/table{n}.xml", W + "spreadsheetml.table+xml") for n in (1, 2, 5)]
+    ov += [(f"/xl/tables/table{n}.xml", W + "spreadsheetml.table+xml") for n in (1, 2, 5, 6)]
     ov += [(f"/xl/queryTables/queryTable{n}.xml", W + "spreadsheetml.queryTable+xml") for n in (1, 2)]
     ov += [("/xl/drawings/drawing1.xml", W + "drawing+xml"),
            ("/xl/theme/theme1.xml", W + "theme+xml"), ("/xl/styles.xml", W + "spreadsheetml.styles+xml"),
@@ -1371,4 +1478,4 @@ def main(src, dst):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)

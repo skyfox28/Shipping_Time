@@ -5,6 +5,7 @@ the same tables so that the workbook can be shipped with its query tables
 already filled (and so that both can be cross-checked).
 """
 import datetime as dt
+from pathlib import Path
 
 import pandas as pd
 
@@ -34,18 +35,32 @@ M_CAMIONS = r'''let
     KeyOf = (itin as any, start as any) as text =>
         Text.From(itin) & "|" & DateTime.ToText(start, "yyyy-MM-dd HH:mm"),
 
+    TxtId = (v as any) as text =>
+        if v = null then "" else if v is number then Number.ToText(v, "0") else Text.Trim(Text.From(v)),
+
+    // ---- ZM19 : une ligne par unité de manutention -> nombre de palettes (table CodesPalettes)
+    Z1 = Table.NestedJoin(ZM19_DATA, {"Code palette"}, Codes_Palettes, {"CodeTxt"}, "CP", JoinKind.LeftOuter),
+    Z2 = Table.AddColumn(Z1, "Pal", each if Table.IsEmpty([CP]) then 1 else [CP]{0}[Pal], type number),
+    ZLv = Table.Group(Z2, {"Livraison"}, {{"ZPalL", each List.Sum([Pal]), type number}}),
+    ZLv2 = Table.RenameColumns(ZLv, {{"Livraison", "ZLiv"}}),
+    ZTr = Table.Group(Z2, {"N° transport"}, {{"ZPalT", each List.Sum([Pal]), type number}}),
+    ZTr2 = Table.RenameColumns(ZTr, {{"N° transport", "ZTr"}}),
+
     // ---- LIKP : une ligne par livraison -> une ligne par camion
     L1 = Table.AddColumn(LIKP_DATA, "PlanStart", each ToDT([#"Date de chargement"], [#"Heure chargement"], false)),
     L2 = Table.AddColumn(L1, "SM", each ToDT([#"Date réelle MS"], [#"Heure sortie march."], true)),
     L3 = Table.SelectRows(L2, each [PlanStart] <> null and [#"Itinéraire"] <> null),
     L4 = Table.AddColumn(L3, "Clé", each KeyOf([#"Itinéraire"], [PlanStart]), type text),
-    LG = Table.Group(L4, {"Clé"}, {
+    L5 = Table.AddColumn(L4, "LivTxt", each TxtId([Livraison]), type text),
+    L6 = Table.Join(L5, "LivTxt", ZLv2, "ZLiv", JoinKind.LeftOuter),
+    LG = Table.Group(L6, {"Clé"}, {
         {"L_Transporteur", each List.First([#"Itinéraire"]), type text},
         {"L_PlanStart", each List.First([PlanStart]), type datetime},
         {"Nb livraisons", each Table.RowCount(_), Int64.Type},
         {"Nb colis", each List.Sum(List.RemoveNulls([#"Nombre de colis"])), Int64.Type},
         {"Sortie marchandise", each List.Max(List.RemoveNulls([SM])), type nullable datetime},
-        {"Cariste", each Mode([#"Modifié par"]), type nullable text}}),
+        {"Cariste", each Mode([#"Modifié par"]), type nullable text},
+        {"PalL", each List.Sum(List.RemoveNulls([ZPalL])), type nullable number}}),
 
     // ---- VTTK : une ligne par bon de chargement -> une ligne par camion
     V1 = Table.AddColumn(VTTK_DATA, "PlanStart", each ToDT([#"Date planif. enreg."], [#"HrePlanifDébutCharg."], false)),
@@ -64,7 +79,9 @@ M_CAMIONS = r'''let
     V8 = Table.AddColumn(V7, "TR", each Shift6(ToDT([#"Début réel transport"], [#"HreRéelleDébutTransp"], true), [MO])),
     V9 = Table.SelectRows(V8, each [PlanStart] <> null and [#"Itinéraire transport"] <> null),
     V10 = Table.AddColumn(V9, "VClé", each KeyOf([#"Itinéraire transport"], [PlanStart]), type text),
-    VG = Table.Group(V10, {"VClé"}, {
+    V11 = Table.AddColumn(V10, "TrTxt", each TxtId([#"Nº du transport"]), type text),
+    V12 = Table.Join(V11, "TrTxt", ZTr2, "ZTr", JoinKind.LeftOuter),
+    VG = Table.Group(V12, {"VClé"}, {
         {"V_Transporteur", each List.First([#"Itinéraire transport"]), type text},
         {"V_PlanStart", each List.First([PlanStart]), type datetime},
         {"Nb bons VTTK", each Table.RowCount(_), Int64.Type},
@@ -72,7 +89,8 @@ M_CAMIONS = r'''let
         {"Fin prévue VTTK", each List.Max(List.RemoveNulls([PlanEnd])), type nullable datetime},
         {"Début réel", each List.Min(List.RemoveNulls([Deb])), type nullable datetime},
         {"Fin réelle", each List.Max(List.RemoveNulls([Fin])), type nullable datetime},
-        {"Début transport", each List.Max(List.RemoveNulls([TR])), type nullable datetime}}),
+        {"Début transport", each List.Max(List.RemoveNulls([TR])), type nullable datetime},
+        {"PalV", each List.Sum(List.RemoveNulls(Table.Distinct(_, {"TrTxt"})[ZPalT])), type nullable number}}),
 
     // ---- rapprochement LIKP / VTTK
     J = Table.Join(LG, "Clé", VG, "VClé", JoinKind.FullOuter),
@@ -95,9 +113,12 @@ M_CAMIONS = r'''let
             {"Nb livraisons", each if _ = null then 0 else _, Int64.Type},
             {"Nb bons VTTK", each if _ = null then 0 else _, Int64.Type},
             {"Nb colis", each if _ = null then 0 else _, Int64.Type}}),
-    Sel = Table.SelectColumns(C9, {"Key", "Date", "Semaine", "Lundi", "Transporteur", "Créneau", "Heure créneau",
+    C10 = Table.AddColumn(C9, "Palettes", each
+            if [PalV] = null then [PalL] else if [PalL] = null then [PalV] else List.Max({[PalV], [PalL]}),
+            type nullable number),
+    Sel = Table.SelectColumns(C10, {"Key", "Date", "Semaine", "Lundi", "Transporteur", "Créneau", "Heure créneau",
             "Début prévu", "Fin prévue VTTK", "Début réel", "Fin réelle", "Début transport", "Sortie marchandise",
-            "Cariste", "Nb livraisons", "Nb bons VTTK", "Nb colis", "N° transports", "Source"}),
+            "Cariste", "Nb livraisons", "Nb bons VTTK", "Nb colis", "N° transports", "Source", "Palettes"}),
     Ren = Table.RenameColumns(Sel, {{"Key", "Clé"}}),
     Sorted = Table.Sort(Ren, {{"Début prévu", Order.Ascending}, {"Transporteur", Order.Ascending}})
 in
@@ -117,6 +138,78 @@ M_SEMAINES = '''let
 in
     R'''
 
+ZM19_PATH = r"P:\Distribution\LOG_MTX3\Répertoires_nominatifs\Galaad Poivey\Tool_Box\Shipping_Loading\ZM19\ZM19_DATA.xls"
+
+# SAP "feuille de calcul" export: UTF-16 text, tab separated, report header lines before the column titles.
+M_ZM19 = r'''let
+    Chemin = "%s",
+    Brut = Csv.Document(File.Contents(Chemin), [Delimiter = "#(tab)", Columns = 30, Encoding = 1200, QuoteStyle = QuoteStyle.None]),
+    Txt = (v as any) as text => if v = null then "" else Text.Trim(Text.From(v)),
+    Lignes = List.Transform(Table.ToRows(Brut), (r) => List.Transform(r, Txt)),
+    PosEnt = List.PositionOf(List.Transform(Lignes, (r) => List.Contains(r, "Document") and List.Contains(r, "Exp")), true),
+    Ent = Lignes{PosEnt},
+    iUM = List.PositionOf(Ent, "Uté stckage"),
+    iTyp = List.PositionOf(Ent, "Typ Pal"),
+    iDoc = List.PositionOf(Ent, "Document"),
+    iExp = List.PositionOf(Ent, "Exp"),
+    iDat = List.PositionOf(Ent, "Date"),
+    iNom = List.PositionOf(Ent, "Nom 1"),
+    Val = (r as list, i as number) as text => if i < 0 then "" else r{i},
+    Donnees = List.Skip(Lignes, PosEnt + 1),
+    Utiles = List.Select(Donnees, (r) => r{iDoc} <> "" and Text.Select(r{iDoc}, {"0".."9"}) = r{iDoc}),
+    Rows = List.Transform(Utiles, (r) => {Val(r, iUM), Val(r, iTyp), r{iDoc}, Val(r, iExp), Val(r, iDat), Val(r, iNom)}),
+    T = Table.FromRows(Rows, {"UM", "Code palette", "Livraison", "N° transport", "DateTxt", "Destinataire"}),
+    D = Table.AddColumn(T, "Date", each try #date(Number.From(Text.End([DateTxt], 4)),
+            Number.From(Text.Middle([DateTxt], 3, 2)), Number.From(Text.Start([DateTxt], 2))) otherwise null, type nullable date),
+    S = Table.SelectColumns(D, {"UM", "Code palette", "Livraison", "N° transport", "Date", "Destinataire"}),
+    U = Table.Distinct(S, {"UM", "Livraison"}),
+    R = Table.TransformColumnTypes(U, {{"UM", type text}, {"Code palette", type text}, {"Livraison", type text},
+            {"N° transport", type text}, {"Destinataire", type text}})
+in
+    R''' % ZM19_PATH
+
+# connection-only query: the editable table CodesPalettes (sheet Codes_Palettes)
+M_CODES = r'''let
+    Src = Excel.CurrentWorkbook(){[Name = "CodesPalettes"]}[Content],
+    T = Table.SelectRows(Src, each [Code] <> null and Text.Trim(Text.From([Code])) <> ""),
+    C = Table.AddColumn(T, "CodeTxt", each
+            if [Code] is number then Text.PadStart(Number.ToText([Code], "0"), 5, "0") else Text.Trim(Text.From([Code])), type text),
+    P = Table.AddColumn(C, "Pal", each try Number.From([#"Nb palettes"]) otherwise 1, type number),
+    S = Table.SelectColumns(P, {"CodeTxt", "Pal"}),
+    D = Table.Distinct(S, {"CodeTxt"})
+in
+    D'''
+
+ZM19_COLS = ["UM", "Code palette", "Livraison", "N° transport", "Date", "Destinataire"]
+
+# Codes des supports (liste fournie par le site). 06991 : « Sans support » = 0 pour 2530/2550.
+CODES_PALETTES = [  # code, description, palettes, site / commentaire
+    ("FE025", "Palette Europe", 1, "2530/2550"), ("FE050", "2 Palettes Europe", 2, "2530/2550"),
+    ("FE075", "3 Palettes Europe", 3, "2530/2550"), ("FE100", "4 Palettes Europe", 4, "2530/2550"),
+    ("FE125", "5 Palettes Europe", 5, "2530/2550"), ("FE150", "6 Palettes Europe", 6, "2530/2550"),
+    ("FE175", "7 Palettes Europe", 7, "2530/2550"), ("FE200", "8 Palettes Europe", 8, "2530/2550"),
+    ("FH017", "Demi palette", 1, "2530/2550"), ("FA000", "Sans support", 0, "2530/2550"),
+    ("06991", "Sans support / carton only", 0, "2530/2550 (2540 PC1 : 1)"),
+    ("FP025", "Palette perdue / lost", 0, "2530/2550 - not used"), ("FP032", "Palette perdue / lost", 0, "2530/2550 - not used"),
+    ("FE032", "Palette Europe alternative", 1, "2530/2550 - not used"),
+    ("06988", "Demi palette", 1, "2540 PC1"), ("06990", "Sans support", 1, "2540 PC1"),
+    ("06992", "Bac Delaize", 0, "2540 PC1"), ("00187", "1 Palette Europe", 1, "2540 PC1"),
+    ("94550", "2 Palettes Europe", 2, "2540"), ("94551", "3 Palettes Europe", 3, "2540"),
+    ("94552", "4 Palettes Europe", 4, "2540"), ("94554", "5 Palettes Europe", 5, "2540"),
+    ("94555", "6 Palettes Europe", 6, "2540"), ("94697", "7 Palettes Europe", 7, "2540"),
+    ("94698", "8 Palettes Europe", 8, "2540"),
+    ("95389", "1/2 Palette LPR", 1, "2540 QC2"), ("95390", "1/4 Palette LPR", 1, "2540 QC2"),
+    ("95382", "1 Palette LPR 80x120", 1, "2540 QC2"), ("95383", "2 Palettes LPR 80x120", 2, "2540 QC2"),
+    ("95384", "3 Palettes LPR 80x120", 3, "2540 QC2"), ("95385", "4 Palettes LPR 80x120", 4, "2540 QC2"),
+    ("95386", "5 Palettes LPR 80x120", 5, "2540 QC2"), ("95387", "6 Palettes LPR 80x120", 6, "2540 QC2"),
+    ("95397", "7 Palettes LPR 80x120", 7, "2540 QC2"), ("95388", "8 Palettes LPR 80x120", 8, "2540 QC2"),
+    ("01177", "1/2 Palette LPR", 1, "2540 PC1"), ("01179", "1/4 Palette LPR", 1, "2540 PC1"),
+    ("01180", "1 Palette LPR 80x120", 1, "2540 PC1"), ("01181", "2 Palettes LPR 80x120", 2, "2540 PC1"),
+    ("01182", "3 Palettes LPR 80x120", 3, "2540 PC1"), ("01183", "4 Palettes LPR 80x120", 4, "2540 PC1"),
+    ("01184", "5 Palettes LPR 80x120", 5, "2540 PC1"), ("01185", "6 Palettes LPR 80x120", 6, "2540 PC1"),
+    ("01186", "7 Palettes LPR 80x120", 7, "2540 PC1"), ("01187", "8 Palettes LPR 80x120", 8, "2540 PC1"),
+]
+
 # name -> (M, columns, Fill type codes: 3 Int64, 6 text, 7 datetime, 9 date)
 QUERIES = {
     "Liste_Caristes": (m_list("Cariste", "Cariste", "type text"), ["Cariste"], [6]),
@@ -125,10 +218,10 @@ QUERIES = {
     "Liste_Semaines": (M_SEMAINES, ["Semaine", "Lundi"], [6, 9]),
 }
 
-CAMIONS_TYPES = [6, 9, 6, 9, 6, 6, 3, 7, 7, 7, 7, 7, 7, 6, 3, 3, 3, 6, 6]
+CAMIONS_TYPES = [6, 9, 6, 9, 6, 6, 3, 7, 7, 7, 7, 7, 7, 6, 3, 3, 3, 6, 6, 5]
 CAMIONS_COLS = ["Clé", "Date", "Semaine", "Lundi", "Transporteur", "Créneau", "Heure créneau", "Début prévu",
                 "Fin prévue VTTK", "Début réel", "Fin réelle", "Début transport", "Sortie marchandise",
-                "Cariste", "Nb livraisons", "Nb bons VTTK", "Nb colis", "N° transports", "Source"]
+                "Cariste", "Nb livraisons", "Nb bons VTTK", "Nb colis", "N° transports", "Source", "Palettes"]
 
 
 # ------------------------------------------------------------------ pandas mirror
@@ -173,14 +266,58 @@ def _min(xs):
     return min(xs) if xs else None
 
 
-def camions(likp: pd.DataFrame, vttk: pd.DataFrame) -> pd.DataFrame:
+def _id(v):
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return ""
+    if isinstance(v, (int, float)):
+        return str(int(v))
+    return str(v).strip()
+
+
+def zm19(path) -> pd.DataFrame:
+    """Same parsing as M_ZM19."""
+    raw = Path(path).read_bytes().decode("utf-16")
+    lines = [[c.strip() for c in ln.split("\t")] for ln in raw.splitlines()]
+    pos = next(i for i, r in enumerate(lines) if "Document" in r and "Exp" in r)
+    h = lines[pos]
+    ix = {k: (h.index(k) if k in h else -1) for k in ["Uté stckage", "Typ Pal", "Document", "Exp", "Date", "Nom 1"]}
+
+    def val(r, k):
+        i = ix[k]
+        return r[i] if 0 <= i < len(r) else ""
+    rows, seen = [], set()
+    for r in lines[pos + 1:]:
+        d = val(r, "Document")
+        if not d or not d.isdigit():
+            continue
+        um = val(r, "Uté stckage")
+        if (um, d) in seen:
+            continue
+        seen.add((um, d))
+        try:
+            dd = dt.datetime.strptime(val(r, "Date"), "%d.%m.%Y").date()
+        except ValueError:
+            dd = None
+        rows.append([um, val(r, "Typ Pal"), d, val(r, "Exp"), dd, val(r, "Nom 1")])
+    return pd.DataFrame(rows, columns=ZM19_COLS)
+
+
+def camions(likp: pd.DataFrame, vttk: pd.DataFrame, zm: pd.DataFrame = None) -> pd.DataFrame:
+    codes = {c: n for c, _d, n, _s in CODES_PALETTES}
+    palL, palT = {}, {}
+    if zm is not None:
+        for r in zm.to_dict("records"):
+            n = codes.get(r["Code palette"], 1)
+            palL[r["Livraison"]] = palL.get(r["Livraison"], 0) + n
+            palT[r["N° transport"]] = palT.get(r["N° transport"], 0) + n
     L = {}
     for r in likp.to_dict("records"):
         ps = _dt(r["Date de chargement"], r["Heure chargement"], False)
         if ps is None or pd.isna(r["Itinéraire"]):
             continue
         k = _key(r["Itinéraire"], ps)
-        g = L.setdefault(k, {"tr": r["Itinéraire"], "ps": ps, "n": 0, "colis": 0, "sm": [], "car": []})
+        g = L.setdefault(k, {"tr": r["Itinéraire"], "ps": ps, "n": 0, "colis": 0, "sm": [], "car": [], "pal": []})
+        g["pal"].append(palL.get(_id(r["Livraison"])))
         g["n"] += 1
         g["colis"] += 0 if pd.isna(r["Nombre de colis"]) else int(r["Nombre de colis"])
         g["sm"].append(_dt(r["Date réelle MS"], r["Heure sortie march."], True))
@@ -201,7 +338,8 @@ def camions(likp: pd.DataFrame, vttk: pd.DataFrame) -> pd.DataFrame:
         tr = _shift6(_dt(r["Début réel transport"], r["HreRéelleDébutTransp"], True), mo)
         k = _key(r["Itinéraire transport"], ps)
         g = V.setdefault(k, {"tr": r["Itinéraire transport"], "ps": ps, "n": 0, "nos": [], "pe": [], "deb": [],
-                             "fin": [], "trs": []})
+                             "fin": [], "trs": [], "pal": {}})
+        g["pal"][_id(r["Nº du transport"])] = palT.get(_id(r["Nº du transport"]))
         g["n"] += 1
         g["nos"].append(r["Nº du transport"])
         g["pe"].append(pe)
@@ -228,9 +366,25 @@ def camions(likp: pd.DataFrame, vttk: pd.DataFrame) -> pd.DataFrame:
             "Nb colis": l["colis"] if l else 0,
             "N° transports": ", ".join(str(int(x)) for x in sorted(x for x in v["nos"] if not pd.isna(x))) if v else None,
             "Source": "LIKP + VTTK" if (l and v) else ("LIKP seul" if l else "VTTK seul"),
+            "Palettes": _pal(l, v),
         })
     df = pd.DataFrame(rows, columns=CAMIONS_COLS)
     return df.sort_values(["Début prévu", "Transporteur"], kind="stable").reset_index(drop=True)
+
+
+def _sum(xs):
+    xs = [x for x in xs if x is not None]
+    return sum(xs) if xs else None
+
+
+def _pal(l, v):
+    a = _sum(v["pal"].values()) if v else None
+    b = _sum(l["pal"]) if l else None
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return max(a, b)
 
 
 def lists(cam: pd.DataFrame):

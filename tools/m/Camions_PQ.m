@@ -23,18 +23,32 @@ let
     KeyOf = (itin as any, start as any) as text =>
         Text.From(itin) & "|" & DateTime.ToText(start, "yyyy-MM-dd HH:mm"),
 
+    TxtId = (v as any) as text =>
+        if v = null then "" else if v is number then Number.ToText(v, "0") else Text.Trim(Text.From(v)),
+
+    // ---- ZM19 : une ligne par unité de manutention -> nombre de palettes (table CodesPalettes)
+    Z1 = Table.NestedJoin(ZM19_DATA, {"Code palette"}, Codes_Palettes, {"CodeTxt"}, "CP", JoinKind.LeftOuter),
+    Z2 = Table.AddColumn(Z1, "Pal", each if Table.IsEmpty([CP]) then 1 else [CP]{0}[Pal], type number),
+    ZLv = Table.Group(Z2, {"Livraison"}, {{"ZPalL", each List.Sum([Pal]), type number}}),
+    ZLv2 = Table.RenameColumns(ZLv, {{"Livraison", "ZLiv"}}),
+    ZTr = Table.Group(Z2, {"N° transport"}, {{"ZPalT", each List.Sum([Pal]), type number}}),
+    ZTr2 = Table.RenameColumns(ZTr, {{"N° transport", "ZTr"}}),
+
     // ---- LIKP : une ligne par livraison -> une ligne par camion
     L1 = Table.AddColumn(LIKP_DATA, "PlanStart", each ToDT([#"Date de chargement"], [#"Heure chargement"], false)),
     L2 = Table.AddColumn(L1, "SM", each ToDT([#"Date réelle MS"], [#"Heure sortie march."], true)),
     L3 = Table.SelectRows(L2, each [PlanStart] <> null and [#"Itinéraire"] <> null),
     L4 = Table.AddColumn(L3, "Clé", each KeyOf([#"Itinéraire"], [PlanStart]), type text),
-    LG = Table.Group(L4, {"Clé"}, {
+    L5 = Table.AddColumn(L4, "LivTxt", each TxtId([Livraison]), type text),
+    L6 = Table.Join(L5, "LivTxt", ZLv2, "ZLiv", JoinKind.LeftOuter),
+    LG = Table.Group(L6, {"Clé"}, {
         {"L_Transporteur", each List.First([#"Itinéraire"]), type text},
         {"L_PlanStart", each List.First([PlanStart]), type datetime},
         {"Nb livraisons", each Table.RowCount(_), Int64.Type},
         {"Nb colis", each List.Sum(List.RemoveNulls([#"Nombre de colis"])), Int64.Type},
         {"Sortie marchandise", each List.Max(List.RemoveNulls([SM])), type nullable datetime},
-        {"Cariste", each Mode([#"Modifié par"]), type nullable text}}),
+        {"Cariste", each Mode([#"Modifié par"]), type nullable text},
+        {"PalL", each List.Sum(List.RemoveNulls([ZPalL])), type nullable number}}),
 
     // ---- VTTK : une ligne par bon de chargement -> une ligne par camion
     V1 = Table.AddColumn(VTTK_DATA, "PlanStart", each ToDT([#"Date planif. enreg."], [#"HrePlanifDébutCharg."], false)),
@@ -53,7 +67,9 @@ let
     V8 = Table.AddColumn(V7, "TR", each Shift6(ToDT([#"Début réel transport"], [#"HreRéelleDébutTransp"], true), [MO])),
     V9 = Table.SelectRows(V8, each [PlanStart] <> null and [#"Itinéraire transport"] <> null),
     V10 = Table.AddColumn(V9, "VClé", each KeyOf([#"Itinéraire transport"], [PlanStart]), type text),
-    VG = Table.Group(V10, {"VClé"}, {
+    V11 = Table.AddColumn(V10, "TrTxt", each TxtId([#"Nº du transport"]), type text),
+    V12 = Table.Join(V11, "TrTxt", ZTr2, "ZTr", JoinKind.LeftOuter),
+    VG = Table.Group(V12, {"VClé"}, {
         {"V_Transporteur", each List.First([#"Itinéraire transport"]), type text},
         {"V_PlanStart", each List.First([PlanStart]), type datetime},
         {"Nb bons VTTK", each Table.RowCount(_), Int64.Type},
@@ -61,7 +77,8 @@ let
         {"Fin prévue VTTK", each List.Max(List.RemoveNulls([PlanEnd])), type nullable datetime},
         {"Début réel", each List.Min(List.RemoveNulls([Deb])), type nullable datetime},
         {"Fin réelle", each List.Max(List.RemoveNulls([Fin])), type nullable datetime},
-        {"Début transport", each List.Max(List.RemoveNulls([TR])), type nullable datetime}}),
+        {"Début transport", each List.Max(List.RemoveNulls([TR])), type nullable datetime},
+        {"PalV", each List.Sum(List.RemoveNulls(Table.Distinct(_, {"TrTxt"})[ZPalT])), type nullable number}}),
 
     // ---- rapprochement LIKP / VTTK
     J = Table.Join(LG, "Clé", VG, "VClé", JoinKind.FullOuter),
@@ -84,9 +101,12 @@ let
             {"Nb livraisons", each if _ = null then 0 else _, Int64.Type},
             {"Nb bons VTTK", each if _ = null then 0 else _, Int64.Type},
             {"Nb colis", each if _ = null then 0 else _, Int64.Type}}),
-    Sel = Table.SelectColumns(C9, {"Key", "Date", "Semaine", "Lundi", "Transporteur", "Créneau", "Heure créneau",
+    C10 = Table.AddColumn(C9, "Palettes", each
+            if [PalV] = null then [PalL] else if [PalL] = null then [PalV] else List.Max({[PalV], [PalL]}),
+            type nullable number),
+    Sel = Table.SelectColumns(C10, {"Key", "Date", "Semaine", "Lundi", "Transporteur", "Créneau", "Heure créneau",
             "Début prévu", "Fin prévue VTTK", "Début réel", "Fin réelle", "Début transport", "Sortie marchandise",
-            "Cariste", "Nb livraisons", "Nb bons VTTK", "Nb colis", "N° transports", "Source"}),
+            "Cariste", "Nb livraisons", "Nb bons VTTK", "Nb colis", "N° transports", "Source", "Palettes"}),
     Ren = Table.RenameColumns(Sel, {{"Key", "Clé"}}),
     Sorted = Table.Sort(Ren, {{"Début prévu", Order.Ascending}, {"Transporteur", Order.Ascending}})
 in
