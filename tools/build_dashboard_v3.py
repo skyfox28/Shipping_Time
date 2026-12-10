@@ -812,7 +812,7 @@ def dashboard(tmp, sb, dx):
          22: 12}
     for r in range(6, 13):
         H[r] = 22
-    H.update({121: 20, 122: 40, 123: 30, 124: 10})
+    H.update({121: 20, 122: 40, 123: 40, 124: 10})
     for r in range(23, last_row + 1):
         H.setdefault(r, 18)
     sh.heights.update(H)
@@ -1013,7 +1013,7 @@ def dashboard(tmp, sb, dx):
              S["section"])
     P = (121, 122, 123)
     card(0, P, "PALETTES CHARGÉES", "=K_Pal", INT,
-         '=IF(K_NPal=0,"aucune donnée ZM19 sur la sélection",TEXT(K_PalCam,"0.0")&" palettes par camion en moyenne · "'
+         '=IF(K_NPal=0,"aucune donnée ZM19 sur la sélection",FIXED(K_PalCam,1)&" palettes par camion en moyenne · "'
          '&K_NPal&" camions")', accent=ORANGE, size=20)
     card(1, P, "TEMPS PAR PALETTE EN PLUS", "=K_PPente", '+0.0" min";-0.0" min"',
          '=IF(K_PPente="","pas assez de camions avec palettes","chaque palette en plus ajoute en moyenne "'
@@ -1049,7 +1049,7 @@ def dashboard(tmp, sb, dx):
     CF.append((f"K127:K{126 + nb}", [(f.replace("X", "K127"), c) for f, c in resp_cf]))
     sh.block(f"B{128 + nb}:L{132 + nb}",
              '="Lecture : si le temps moyen monte nettement d\'une tranche à l\'autre, le nombre de palettes pèse sur le '
-             'chargement. Tendance actuelle : "&IF(K_PPente="","—",TEXT(K_PFixe,"0")&" min + "&TEXT(K_PPente,"0.00")'
+             'chargement. Tendance actuelle : "&IF(K_PPente="","—",TEXT(K_PFixe,"0")&" min + "&FIXED(K_PPente,2)'
              '&" min par palette (ex. 30 palettes ≈ "&TEXT(K_PFixe+30*K_PPente,"0")&" min)")&". Seuls les camions avec '
              'une mesure valide et des palettes ZM19 sont pris en compte ; les segments du tableau de bord s\'appliquent."',
              S["note"])
@@ -1368,6 +1368,10 @@ def vba_installer():
     body += [
         "    AjouterSegments",
         "    On Error Resume Next",
+        "    With wb.Worksheets(\"Camions\")   ' dates + heures : colonnes assez larges (sinon #####)",
+        "        .Range(\"H:M\").ColumnWidth = 15",
+        "        .Range(\"H:M\").NumberFormat = \"dd/mm/yy hh:mm\"",
+        "    End With",
         "    For Each ws In wb.Worksheets",
         "        For Each lo In ws.ListObjects",
         "            If lo.SourceType = xlSrcQuery Then lo.QueryTable.RefreshOnFileOpen = True: lo.QueryTable.BackgroundQuery = False",

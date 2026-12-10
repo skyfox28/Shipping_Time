@@ -1,0 +1,15 @@
+' Correctif : moyenne de palettes par camion (décimale) + largeur des colonnes date/heure de Camions
+' Alt+F11 > Insertion > Module > coller > F5, puis Ctrl+S (format .xlsx, répondre OUI)
+Sub CorrectifPalettes()
+    With ThisWorkbook.Worksheets("Dashboard")
+        .Range("B123").Formula = "=IF(K_NPal=0,""aucune donnée ZM19 sur la sélection"",FIXED(K_PalCam,1)&"" palettes par camion en moyenne · ""&K_NPal&"" camions"")"
+        .Range("B134").Formula = "=""Lecture : si le temps moyen monte nettement d'une tranche à l'autre, le nombre de palettes pèse sur le chargement. Tendance actuelle : ""&IF(K_PPente="""",""—"",TEXT(K_PFixe,""0"")&"" min + ""&FIXED(K_PPente,2)&"" min par palette (ex. 30 palettes " & ChrW(8776) & " ""&TEXT(K_PFixe+30*K_PPente,""0"")&"" min)"")&"". Seuls les camions avec une mesure valide et des palettes ZM19 sont pris en compte ; les segments du tableau de bord s'appliquent."""
+        .Rows(123).RowHeight = 30
+    End With
+    With ThisWorkbook.Worksheets("Camions")
+        .Range("H:M").ColumnWidth = 15
+        .Range("H:M").NumberFormat = "dd/mm/yy hh:mm"
+        .Range("V:V").ColumnWidth = 15
+    End With
+    MsgBox "Correctif appliqué.", vbInformation
+End Sub

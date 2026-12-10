@@ -35,6 +35,10 @@ Sub InstallerRequetes()
     ChargerTable "Liste_Transporteurs", "TransporteurStats", "TblTransporteurs", 1
     AjouterSegments
     On Error Resume Next
+    With wb.Worksheets("Camions")   ' dates + heures : colonnes assez larges (sinon #####)
+        .Range("H:M").ColumnWidth = 15
+        .Range("H:M").NumberFormat = "dd/mm/yy hh:mm"
+    End With
     For Each ws In wb.Worksheets
         For Each lo In ws.ListObjects
             If lo.SourceType = xlSrcQuery Then lo.QueryTable.RefreshOnFileOpen = True: lo.QueryTable.BackgroundQuery = False
