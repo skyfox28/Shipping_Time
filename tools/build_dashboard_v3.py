@@ -55,6 +55,7 @@ NCR = 14   # slot rows on the dashboard
 NW = 12    # weeks in the trend
 NK = 10    # top caristes / transporteurs
 NH = 15    # top trucks hors créneau
+NDEC = 8   # top transporteurs with shifted loadings
 # pallet (UM) bands: (label, lower bound) -- a truck holds ~33 pallets on the floor, 66 double-stacked;
 # above that, orders with one pallet per article (multi-UM: many scans for few floor spaces)
 PAL_BANDS = [("1 à 10", 0), ("11 à 20", 10.5), ("21 à 33", 20.5), ("34 à 66", 33.5), ("67 et +", 66.5)]
@@ -69,6 +70,7 @@ SHEETS = [
     ("Dashboard", "sheet1.xml", None),
     ("Hors_créneau", "sheet15.xml", None),
     ("À_vérifier", "sheet16.xml", None),
+    ("Décalés", "sheet17.xml", None),
     ("Mode_emploi", "sheet11.xml", None),
     ("Paramètres", "sheet7.xml", None),
     ("Camions", "sheet2.xml", None),
@@ -87,31 +89,29 @@ IDX = {n: i for i, (n, _, _) in enumerate(SHEETS)}
 
 PARAMS = [  # name, label, value, unit, explanation, number format
     ("Param_DureeCreneau", "Durée d'un créneau", 120, "min",
-     "Utilisée quand le bon VTTK n'a pas d'heure de fin planifiée (sinon : fin planifiée VTTK).", "0"),
+     "Si le bon VTTK n'a pas d'heure de fin.", "0"),
     ("Param_Tolerance", "Tolérance de dépassement", 20, "min",
-     "Fin réelle jusqu'à X min après la fin du créneau = « Dépassement toléré » (compté comme respecté).", "0"),
+     "Fin de chargement jusqu'à X min après le créneau : compté comme respecté.", "0"),
     ("Param_TCMin", "Temps de chargement minimum valide", 2, "min",
-     "En dessous : saisie suspecte (début = fin), exclue des moyennes.", "0"),
+     "En dessous : saisie à vérifier, hors moyennes.", "0"),
     ("Param_TCMax", "Temps de chargement maximum valide", 180, "min",
-     "Au-dessus : saisie suspecte (oubli de clôture), exclue des moyennes.", "0"),
+     "Au-dessus : saisie à vérifier (oubli de clôture), hors moyennes.", "0"),
     ("Param_EcartMax", "Écart max. début réel / heure prévue", 12, "h",
-     "Au-delà : camion « chargé un autre jour » → statut À vérifier, exclu du respect du créneau.", "0"),
+     "Au-delà : « chargé un autre jour », hors respect des créneaux.", "0"),
     ("Param_SeuilTC", "Seuil « chargement rapide »", 45, "min",
-     "Sert à l'indicateur « % de chargements < X min ».", "0"),
+     "Pour l'indicateur « chargements rapides ».", "0"),
     ("Param_ObjRespect", "Objectif respect du créneau", 0.85, "%",
      "Vert si atteint.", "0%"),
     ("Param_SeuilRespect", "Seuil d'alerte respect du créneau", 0.70, "%",
      "Orange entre le seuil et l'objectif, rouge en dessous.", "0%"),
     ("Param_ObjTC", "Objectif temps moyen de chargement", 35, "min",
-     "Vert si ≤ objectif, orange jusqu'à +25 %, rouge au-delà. Sert aussi à classer un hors créneau en « chargement long ».", "0"),
+     "Vert si atteint, orange jusqu'à +25 %, rouge au-delà.", "0"),
     ("Param_ObjPct45", "Objectif % chargements rapides", 0.85, "%",
-     "Vert si atteint, orange jusqu'à −15 pts, rouge en dessous.", "0%"),
+     "Vert si atteint, orange jusqu'à −15 points, rouge en dessous.", "0%"),
     ("Param_EcartAttendu", "Écart toléré vs temps attendu", 15, "min",
-     "Temps attendu = temps moyen des camions de la même tranche de palettes (toute la période). Un camion qui le "
-     "dépasse de plus de X min est « plus long que la normale » pour son volume.", "0"),
+     "Au-delà de X min au-dessus du temps attendu : « plus long que normal ».", "0"),
     ("Param_UMMulti", "Seuil commande multi-UM", 66, "palettes",
-     "Au-delà (plus d'UM que de places au sol, même gerbées) : commande à une palette par article "
-     "(ex. Cholet, CSF Nîmes) — beaucoup de scans pour peu de places.", "0"),
+     "Au-delà : commande à une palette par article (Cholet, CSF Nîmes…).", "0"),
 ]
 
 
@@ -297,6 +297,12 @@ def camions_sheet(tmp, sb, cam):
                       f'{r("Dépassement (min)")}+ROW()/100000,"")'),
         ("Rang vérif", f'IF(AND({r("Visible")}=1,{r("Statut données")}<>"OK",{r("Statut données")}<>"Exclu"),ROW(),"")'),
         ("Rang hors date", f'IF(AND({r("Visible")}=1,{r("Statut créneau")}="Hors créneau"),ROW(),"")'),
+        ("Jour chargé", f'IF(ISNUMBER({r("Début réel")}),INT({r("Début réel")}),"")'),
+        ("Décalage (j)", f'IF({r("Jour chargé")}="","",{r("Jour chargé")}-INT({r("Début prévu")}))'),
+        ("Décalé", f'IF(OR({r("Exclu")}=1,INT({r("Début prévu")})>INT(K_DataMax)),"",IF(AND(NOT(ISNUMBER({r("Début réel")})),'
+                   f'NOT(ISNUMBER({r("Fin réelle")}))),"Non chargé",IF(AND({r("Écart OK")}=0,N({r("Décalage (j)")})<>0),'
+                   f'IF({r("Décalage (j)")}>0,"Chargé plus tard","Chargé plus tôt"),"")))'),
+        ("Rang décalé", f'IF(AND({r("Visible")}=1,{r("Décalé")}<>""),ROW(),"")'),
         ("Visible", f'SUBTOTAL(103,{r("Clé")})'),  # row hidden by a slicer -> 0
     ]
     k = table_styles(sb)
@@ -309,7 +315,8 @@ def camions_sheet(tmp, sb, cam):
           "Semaine": k["txt"], "Créneau": k["txt"], "Palettes": k["int"], "Min / palette": k["min1"],
           "Analyse pal.": k["flag"], "Pal. (graph)": k["grey"], "TC (graph)": k["grey"],
           "Tranche pal.": k["int"], "TC attendu (min)": k["min"], "Écart attendu (min)": k["smin"],
-          "Plus long que normal": k["flag"], "Simultanés": k["int"], "Jour sem.": k["int"], "Rang vérif": k["grey"], "Rang hors date": k["grey"]}
+          "Plus long que normal": k["flag"], "Simultanés": k["int"], "Jour sem.": k["int"], "Rang vérif": k["grey"], "Rang hors date": k["grey"],
+          "Jour chargé": k["date"], "Décalage (j)": k["int"], "Rang décalé": k["grey"]}
     w = {"Clé": 24, "Date": 11, "Semaine": 10, "Lundi": 11, "Transporteur": 13, "Créneau": 9, "Heure créneau": 8,
          "Début prévu": 15, "Fin prévue VTTK": 15, "Début réel": 15, "Fin réelle": 15, "Début transport": 15,
          "Sortie marchandise": 15, "Cariste": 12, "Nb livraisons": 9, "Nb bons VTTK": 9, "Nb colis": 8,
@@ -317,7 +324,7 @@ def camions_sheet(tmp, sb, cam):
          "Démarrage (min)": 11, "Écart OK": 7, "Dépassement (min)": 11, "Fin vers sortie (min)": 11,
          "Process (min)": 9, "Exclu": 6, "Statut créneau": 18, "Type dépassement": 16, "Statut données": 22, "Rang hors": 8,
          "Visible": 7, "Palettes": 9, "Min / palette": 9,
-         "TC attendu (min)": 9, "Écart attendu (min)": 9, "Plus long que normal": 9, "Profil UM": 10, "Simultanés": 9}
+         "TC attendu (min)": 9, "Écart attendu (min)": 9, "Plus long que normal": 9, "Profil UM": 10, "Simultanés": 9, "Jour chargé": 11, "Décalage (j)": 9, "Décalé": 15}
     rows = cam[PQ.CAMIONS_COLS].astype(object).where(cam[PQ.CAMIONS_COLS].notna(), None).values.tolist()
     return query_table_parts(tmp, sb, part="sheet2.xml", sheet="Camions", table_no=10, table_id=10, tname=CAM, qt_no=3, conn_id=3,
                              qname="Camions_PQ", data=(PQ.CAMIONS_COLS, rows), calc=calc, styles=st, widths=w,
@@ -417,12 +424,18 @@ def people_sheet(tmp, sb, values, *, who, T, part, sheet, table_no, qt_no, conn_
         ("TC attendu (min)", f'IFERROR(AVERAGEIFS({C("TC attendu (min)")},{by},{C("Écart attendu (min)")},">-100000"),"")'),
         ("Écart vs attendu (min)", f'IFERROR(AVERAGEIFS({C("Écart attendu (min)")},{by}),"")'),
         ("% plus long", f'IFERROR(COUNTIFS({by},{C("Plus long que normal")},1)/COUNTIFS({by},{C("Plus long que normal")},">=0"),"")'),
+        ("Plus tard", f'COUNTIFS({by},{C("Décalé")},"Chargé plus tard")'),
+        ("Plus tôt", f'COUNTIFS({by},{C("Décalé")},"Chargé plus tôt")'),
+        ("Non chargés", f'COUNTIFS({by},{C("Décalé")},"Non chargé")'),
+        ("Décalés", f'{r("Plus tard")}+{r("Plus tôt")}+{r("Non chargés")}'),
+        ("Rang décalés", f'IF({r("Décalés")}>0,{r("Décalés")}+(10000-ROW())/100000,"")'),
         ("Rang", f'IF({r("Camions")}>0,{r("Camions")}+(10000-ROW())/100000,"")'),
     ]
     k = table_styles(sb)
     st = {who: k["txt"], "Camions": k["int"], "TC moyen (min)": k["min"], "% < seuil": k["pct"],
           "Démarrage moyen (min)": k["smin"], "Hors créneau": k["int"], "% respect": k["pct"],
-          "Mesures à vérifier": k["int"], "Rang": k["grey"], "Palettes": k["int"], "Pal. / camion": k["dec1"], "Min / palette": k["min1"],
+          "Mesures à vérifier": k["int"], "Rang": k["grey"], "Plus tard": k["int"], "Plus tôt": k["int"],
+          "Non chargés": k["int"], "Décalés": k["int"], "Rang décalés": k["grey"], "Palettes": k["int"], "Pal. / camion": k["dec1"], "Min / palette": k["min1"],
           "TC attendu (min)": k["min"], "Écart vs attendu (min)": k["smin"], "% plus long": k["pct"]}
     return query_table_parts(tmp, sb, part=part, sheet=sheet, table_no=table_no, table_id=table_no, tname=T, qt_no=qt_no,
                              conn_id=conn_id, qname=qname, data=([who], values), calc=calc, styles=st,
@@ -499,7 +512,7 @@ def codes_sheet(tmp, sb):
 
 
 DETAIL_HR = 11   # header row of the detail sheets (slicers above, rows 5-9)
-DETAIL_SHEETS = ["Hors_créneau", "À_vérifier"]
+DETAIL_SHEETS = ["Hors_créneau", "À_vérifier", "Décalés"]
 ACTIONS = [  # Statut données -> what to correct in SAP
     ("Sans bon VTTK", "Aucun bon de chargement VTTK pour cet itinéraire / horaire : créer ou corriger le bon (heure planifiée)."),
     ("Sans livraison LIKP", "Bon VTTK sans livraison LIKP au même horaire : vérifier la date / heure de chargement des livraisons."),
@@ -523,8 +536,7 @@ def detail_sheet(tmp, sb, *, part, title, intro, rank, n, cols, tab, count_formu
     sh.set("B3", count_formula, cnt)
     sh.set(f"{col(len(cols))}1", '=HYPERLINK("#Dashboard!A1","← Retour au Dashboard")',
            sb.xf(10, True, color="FF338CED", halign="right"))
-    sh.set("B4", "Segments (Semaine, Date, Créneau, Transporteur, Cariste) — reliés à ceux du Dashboard ; les flèches "
-                 "des titres de colonnes permettent aussi de filtrer la liste.", sb.xf(9, italic=True, color="FF9CA3AF"))
+    sh.set("B4", "Les segments suivent ceux du Dashboard. Les flèches des titres de colonnes filtrent aussi la liste.", sb.xf(9, italic=True, color="FF9CA3AF"))
     for r in range(5, 10):
         sh.heights[r] = 21
     HR = DETAIL_HR
@@ -589,9 +601,7 @@ def detail_sheets(tmp, sb, dx):
         ("Type dépassement", Tx("Type dépassement"), "General", 17, None), ("N° transports", Tx("N° transports"), "General", 26, None),
     ]
     detail_sheet(tmp, sb, part="sheet15.xml", title="Camions hors créneau — détail",
-                 intro="Fin de chargement plus de « tolérance » minutes après la fin du créneau. Début tardif = chargement "
-                       "commencé en retard (camion ou préparation, non identifiable dans SAP). Liste du plus récent au "
-                       "plus ancien ; elle suit les segments du Dashboard.",
+                 intro="Chargement fini plus de 20 min après la fin du créneau. Du plus récent au plus ancien.",
                  rank="Rang hors date", n=400, cols=hors_cols, tab="FFDC3C3D",
                  count_formula='=K_Hors&" camions hors créneau dans la sélection  ·  début tardif : "&K_DT&'
                                '"  ·  chargement long : "&K_CL',
@@ -610,11 +620,28 @@ def detail_sheets(tmp, sb, dx):
         ("N° transports", Tx("N° transports"), "General", 26, None),
     ]
     detail_sheet(tmp, sb, part="sheet16.xml", title="Saisies à vérifier — détail par camion",
-                 intro="Camions dont les données SAP sont incomplètes ou incohérentes, avec l'action à mener. Liste du plus "
-                       "récent au plus ancien ; elle suit les segments du Dashboard.",
+                 intro="Saisies SAP incomplètes ou incohérentes, avec l'action à faire. Du plus récent au plus ancien.",
                  rank="Rang vérif", n=600, cols=verif_cols, tab="FFFBB315",
                  count_formula='=K_Verif&" camions à vérifier dans la sélection"',
                  cf=[(4, [('X<>""', dx["FFDC3C3D"])])], row_h=26)
+    dec_cols = [
+        ("Date prévue", I("Date"), DATE, 11, "center"), ("Créneau", Tx("Créneau"), "General", 8, "center"),
+        ("Transporteur", Tx("Transporteur"), "General", 13, None),
+        ("Situation", Tx("Décalé"), "General", 16, None),
+        ("Décalage", f'IF(ISNUMBER({I("Décalage (j)")}),{I("Décalage (j)")},"")', '+0" j";-0" j";0" j"', 9, "center"),
+        ("Début prévu", Nu("Début prévu"), DTM, 14, "center"), ("Début réel", Nu("Début réel"), DTM, 14, "center"),
+        ("Fin réelle", Nu("Fin réelle"), DTM, 14, "center"), ("Cariste", Tx("Cariste"), "General", 12, None),
+        ("Livraisons LIKP", I("Nb livraisons"), "0", 9, "center"), ("Bons VTTK", I("Nb bons VTTK"), "0", 9, "center"),
+        ("N° transports", Tx("N° transports"), "General", 26, None),
+    ]
+    detail_sheet(tmp, sb, part="sheet17.xml", title="Camions chargés un autre jour ou pas chargés",
+                 intro="Prévus un jour et chargés un autre (plus de 12 h d'écart), ou jamais chargés. Du plus récent au "
+                       "plus ancien.",
+                 rank="Rang décalé", n=300, cols=dec_cols, tab="FFE76624",
+                 count_formula='=K_Dec&" chargés un autre jour ("&K_DTard&" plus tard, "&K_DTot&" plus tôt)  ·  "&K_NonCh'
+                               '&" non chargés"',
+                 cf=[(3, [('X="Non chargé"', dx["FFDC3C3D"]), ('X="Chargé plus tard"', dx["FFF4A26B"]),
+                          ('X="Chargé plus tôt"', dx["FF93C5FD"])])])
     return back
 
 
@@ -650,76 +677,58 @@ def params_sheet(tmp, sb):
 
 GUIDE = [
     ("Shipping Loading — mode d'emploi", "t"),
-    ("0. Installation (une seule fois)", "h"),
-    ("Les requêtes Power Query de calcul (Camions_PQ et 4 listes) et les segments du Dashboard sont créés par Excel "
-     "lui-même grâce à une petite macro fournie à côté du classeur (fichier Installation_requetes.txt).", ""),
-    ("1) Ouvrez le classeur, cliquez sur « Activer le contenu ».  2) Alt+F11 → menu Insertion → Module.  "
-     "3) Collez tout le texte du fichier Installation_requetes.txt.  4) Touche F5.  5) Une fois le message "
-     "« Installation terminée » affiché, enregistrez (Ctrl+S) et répondez OUI pour garder le format .xlsx sans macro.", ""),
-    ("Tant que l'installation n'est pas faite, le tableau de bord affiche les chiffres déjà calculés, mais sans "
-     "segments et sans mise à jour de l'onglet Camions.", ""),
-    ("1. Mettre à jour les données", "h"),
-    ("Déposez les exports SAP à jour (mêmes noms de fichiers) dans les dossiers LIKP, VTTK et ZM19 de Shipping_Loading "
-     "(ZM19 : export « feuille de calcul » enregistré sous ZM19_DATA.xls), "
-     "puis ouvrez ce classeur : les requêtes s'actualisent automatiquement à l'ouverture. "
-     "Pour forcer une mise à jour : Données > Actualiser tout (Ctrl+Alt+F5).", ""),
-    ("Si Excel demande les « niveaux de confidentialité » : choisissez « Organisationnel » pour les deux fichiers "
-     "(ou cochez « Ignorer les niveaux de confidentialité »). C'est demandé une seule fois.", ""),
-    ("Palettes : chaque ligne ZM19 est une unité de manutention ; son code support (FE025 = 1 palette Europe, "
-     "FE050 = 2, FA000 = 0…) donne le nombre de palettes (onglet Codes_Palettes, modifiable). Elle est rattachée "
-     "au camion par le n° de transport (VTTK) et, à défaut, par le n° de livraison (LIKP). Min / palette = temps "
-     "de chargement ÷ palettes (mesures valides seulement). Les UM dont ni le transport ni la livraison ne sont "
-     "dans les fichiers LIKP / VTTK sont ignorées. Onglet ZM19_Synthese : UM par code support, rattachées ou non, "
-     "et période couverte par l'export ZM19 (les lignes brutes restent dans la requête ZM19_DATA, non chargée).", ""),
-    ("Palettes = UM scannées : sur les commandes « une palette par article » (ex. Cholet, CSF Nîmes), un camion peut "
-     "compter 200 UM pour 33 places au sol. Au-delà du seuil multi-UM (Paramètres, 66 par défaut) le camion est marqué "
-     "« Multi-UM » (colonne Profil UM de Camions) ; il reste dans tous les calculs.", ""),
-    ("Temps attendu : pour chaque tranche de palettes (1–10, 11–20, 21–33, 34–66, 67 et +), temps moyen de tous les "
-     "camions de la période (mesures valides, hors exclus). Il ne dépend pas des segments. Écart = temps réel − temps "
-     "attendu : il compare les camions, caristes, transporteurs, créneaux et jours à volume égal. « Plus long que "
-     "normal » = écart supérieur à l'écart toléré (Paramètres). Un hors créneau est classé « chargement long » quand "
-     "la durée au-delà du temps attendu pèse plus que le retard au démarrage, sinon « début tardif ».", ""),
-    ("Dashboard page 3 « Temps de chargement et volume » : temps par tranche de palettes (sélection et attendu), nuage de "
-     "points avec la ligne du temps attendu, respect par tranche. Page 4 « Charge de l'activité » : camions et temps "
-     "moyen par jour, effet des chargements simultanés (camions chargés en même temps), jour de la semaine. Page 5 : "
-     "temps par créneau et comparaison des caristes / transporteurs à volume égal.", ""),
-    ("Chaîne de calcul : LIKP_DATA + VTTK_DATA + ZM19_DATA (fichiers SAP) → requête Camions_PQ (un camion par ligne, date et "
-     "heure complètes) → onglet Camions → tableaux de stats → Dashboard. Aucune limite de lignes.", ""),
-    ("2. Le tableau de bord", "h"),
-    ("Les segments (Semaine, Date, Créneau, Transporteur, Cariste) filtrent tout le tableau de bord. "
-     "Cliquez sur l'entonnoir barré d'un segment pour effacer son filtre ; Ctrl+clic pour une sélection multiple.", ""),
-    ("Couleurs des indicateurs : vert = objectif atteint, orange = entre le seuil d'alerte et l'objectif, "
-     "rouge = sous le seuil. Objectifs et seuils : onglet Paramètres.", ""),
-    ("Impression : le Dashboard est mis en page sur 2 feuilles A4 (Fichier > Imprimer).", ""),
-    ("3. Créneaux de 2 h", "h"),
-    ("Un camion = itinéraire (transporteur) + date et heure de chargement prévues. Son créneau commence à l'heure "
-     "prévue et se termine à la fin planifiée du bon VTTK (à défaut : début + durée du créneau, 2 h).", ""),
-    ("Dans le créneau = fin de chargement réelle ≤ fin du créneau · Dépassement toléré = jusqu'à 20 min après · "
-     "Hors créneau = plus de 20 min après. Respect du créneau = (dans le créneau + tolérés) / camions réalisés.", ""),
-    ("Type de dépassement d'un hors créneau (constat, pas une responsabilité) : on compare le retard du début de "
-     "chargement (début réel − heure prévue) et le surplus de durée (temps de chargement − objectif de 35 min). Le plus "
-     "grand des deux donne « Début tardif » ou « Chargement long ». Un début tardif peut venir de l'arrivée du camion "
-     "comme de la préparation : les données SAP ne permettent pas de le savoir.", ""),
-    ("4. Fiabilité des mesures", "h"),
-    ("Toutes les durées sont calculées avec la date ET l'heure (un chargement qui passe minuit est correct). "
-     "Les heures SAP à 00:00 (non saisies) sont ignorées. La correction des décalages de 6 h de SAP est conservée.", ""),
-    ("Mesure valide = temps de chargement entre 2 min et 3 h. Les autres (début = fin, oubli de clôture) sont "
-     "exclues des moyennes et comptées dans « Saisies à vérifier ». Un camion chargé un autre jour ou dont le "
-     "chargement dépasse 3 h a le statut « À vérifier » : il n'entre pas dans le respect du créneau.", ""),
-    ("Statut données (onglet Camions) : Sans bon VTTK · Sans livraison LIKP · Chargement non saisi · "
-     "Chargé un autre jour (début réel à plus de 12 h de l'heure prévue) · Durée à vérifier · "
-     "Sortie march. avant fin · OK. Filtrez cette colonne pour corriger les saisies dans SAP.", ""),
-    ("Cariste d'un camion = celui qui apparaît le plus souvent dans « Modifié par » des livraisons LIKP du camion.", ""),
-    ("5. Onglets", "h"),
-    ("Paramètres : durée du créneau, tolérance, plage de mesure valide, objectifs (cellules jaunes).", ""),
-    ("Camions : une ligne par camion (requête) + colonnes de calcul. CreneauStats, SemaineStats, CaristeStats, "
-     "TransporteurStats : indicateurs par axe, ils suivent les segments du Dashboard.", ""),
-    ("Exclusions : créneaux à ignorer (itinéraire + heure prévue) — ils sont retirés de tous les indicateurs.", ""),
-    ("Codes_Palettes : correspondance code support → nombre de palettes (cellules jaunes) et nombre d'UM ZM19 "
-     "dont le code est inconnu.", ""),
-    ("LIKP_DATA / VTTK_DATA : données brutes chargées par Power Query — ne pas modifier à la main.", ""),
-    ("Requêtes (Données > Requêtes et connexions) : LIKP_DATA et VTTK_DATA lisent les fichiers ; Camions_PQ et "
-     "les listes en découlent. Pour changer de dossier, modifiez la source de LIKP_DATA / VTTK_DATA uniquement.", ""),
+    ("À quoi sert ce fichier", "h"),
+    ("Suivre les chargements : respect des créneaux, temps de chargement, nombre de palettes, et repérer les saisies SAP "
+     "à corriger.", ""),
+    ("Installation (une seule fois)", "h"),
+    ("1. Ouvrir le fichier et cliquer sur « Activer le contenu ».", ""),
+    ("2. Alt+F11, puis Insertion > Module.", ""),
+    ("3. Coller tout le texte de Installation_requetes.txt, puis F5.", ""),
+    ("4. Au message « Installation terminée », enregistrer (Ctrl+S) et répondre Oui pour garder le format .xlsx.", ""),
+    ("Mettre à jour", "h"),
+    ("1. Déposer les exports SAP dans les dossiers LIKP, VTTK et ZM19 de Shipping_Loading, avec les mêmes noms de "
+     "fichiers (ZM19 enregistré sous ZM19_DATA.xls).", ""),
+    ("2. Ouvrir le fichier : la mise à jour se fait toute seule. Sinon : Données > Actualiser tout.", ""),
+    ("Si Excel demande les niveaux de confidentialité : choisir « Organisationnel ».", ""),
+    ("Lire le tableau de bord", "h"),
+    ("Les segments en haut (semaine, date, créneau, transporteur, cariste) filtrent tout le fichier, y compris les listes "
+     "Hors_créneau, À_vérifier et Décalés.", ""),
+    ("Vert = objectif atteint, orange = à surveiller, rouge = sous le seuil. Les objectifs se règlent dans Paramètres.", ""),
+    ("Page 1 : respect des créneaux et tendance par semaine.", ""),
+    ("Page 2 : hors créneau, caristes, transporteurs, qualité des saisies.", ""),
+    ("Page 3 : temps de chargement selon les palettes, camions chargés un autre jour ou pas chargés.", ""),
+    ("Page 4 : charge de l'activité (par jour, chargements simultanés, jour de la semaine, créneau) et comparaison des "
+     "caristes et transporteurs à volume égal.", ""),
+    ("Les règles", "h"),
+    ("Un camion = un transporteur + une date et une heure de chargement prévues.", ""),
+    ("Créneau : de l'heure prévue à la fin prévue du bon VTTK (sinon 2 h).", ""),
+    ("Dans le créneau : le chargement finit avant la fin du créneau. Toléré : jusqu'à 20 min après. Hors créneau : "
+     "au-delà.", ""),
+    ("Hors créneau « début tardif » : le chargement a commencé en retard (camion arrivé tard ou préparation, SAP ne "
+     "permet pas de savoir). « Chargement long » : le chargement a duré plus que d'habitude pour ce nombre de palettes.", ""),
+    ("Chargé un autre jour : le chargement a commencé un autre jour que prévu, avec plus de 12 h d'écart. Non chargé : "
+     "prévu mais rien n'est saisi (pas venu, annulé ou oubli de saisie). Ces camions ne comptent pas dans le respect "
+     "des créneaux.", ""),
+    ("Temps de chargement valide : entre 2 min et 3 h. En dehors, la saisie est à vérifier et n'entre pas dans les "
+     "moyennes.", ""),
+    ("Cariste : celui qui revient le plus souvent dans « Modifié par » des livraisons du camion.", ""),
+    ("Palettes", "h"),
+    ("Le nombre vient de ZM19 : une ligne = une UM scannée, convertie en palettes avec l'onglet Codes_Palettes "
+     "(FE025 = 1, FE050 = 2, FA000 = 0…). Les UM qui ne correspondent à aucun camion sont ignorées.", ""),
+    ("Sur les commandes à une palette par article (Cholet, CSF Nîmes…), un camion peut avoir 200 UM pour 33 places au "
+     "sol. Au-delà de 66, il est marqué « Multi-UM ».", ""),
+    ("Temps attendu : temps moyen des camions de la même tranche de palettes, sur toute la période. Écart = temps réel "
+     "− temps attendu. Positif = plus long que d'habitude pour le même volume.", ""),
+    ("Les onglets", "h"),
+    ("Hors_créneau, À_vérifier, Décalés : la liste des camions concernés (avec l'action à faire dans SAP pour "
+     "À_vérifier).", ""),
+    ("Paramètres : tolérance, objectifs, seuils (cellules jaunes).", ""),
+    ("Camions : une ligne par camion avec tous les calculs.", ""),
+    ("CreneauStats, SemaineStats, CaristeStats, TransporteurStats : les chiffres par créneau, semaine, cariste, "
+     "transporteur.", ""),
+    ("Exclusions : créneaux à ignorer dans tous les calculs.", ""),
+    ("Codes_Palettes : nombre de palettes par code support.", ""),
+    ("LIKP_DATA, VTTK_DATA, ZM19_Synthese : données SAP, à ne pas modifier.", ""),
 ]
 
 
@@ -733,12 +742,10 @@ def guide_sheet(tmp, sb):
             r += 1
             sh.heights[r] = 24
         elif kind == "":
-            sh.heights[r] = 30 if len(text) > 120 else 16
-            if len(text) > 240:
-                sh.heights[r] = 44
+            sh.heights[r] = 15 * (1 + (len(text) - 1) // 115)
         sh.set(f"B{r}", text, st[kind])
         r += 1
-    xml = V2.simple_sheet_xml(sh, "FF6B7280", {1: 2, 2: 140}, freeze_row=False, gridlines=False)
+    xml = V2.simple_sheet_xml(sh, "FF6B7280", {1: 2, 2: 105}, freeze_row=False, gridlines=False)
     (tmp / "xl" / "worksheets" / "sheet11.xml").write_text(xml, encoding="utf-8")
 
 
@@ -805,6 +812,12 @@ def calc_sheet(tmp, sb):
         ("K_PctSim", "% chargés en même temps qu'un autre", f'IF(K_NSim=0,"",COUNTIFS({BASE},{C("Simultanés")},">=1")/K_NSim)'),
         ("K_Sim0", "TC moyen chargé seul", f'IFERROR(AVERAGEIFS({C("TC (min)")},{BASE},{C("Simultanés")},0),"")'),
         ("K_Sim2", "TC moyen avec 2 autres et +", f'IFERROR(AVERAGEIFS({C("TC (min)")},{BASE},{C("Simultanés")},">=2"),"")'),
+        ("K_DTard", "Chargés plus tard", f'COUNTIFS({BASE},{C("Décalé")},"Chargé plus tard")'),
+        ("K_DTot", "Chargés plus tôt", f'COUNTIFS({BASE},{C("Décalé")},"Chargé plus tôt")'),
+        ("K_NonCh", "Non chargés", f'COUNTIFS({BASE},{C("Décalé")},"Non chargé")'),
+        ("K_Dec", "Chargés un autre jour", "K_DTard+K_DTot"),
+        ("K_Dec1", "Chargés le lendemain", f'COUNTIFS({BASE},{C("Décalé")},"Chargé plus tard",{C("Décalage (j)")},1)'),
+        ("K_DecMoy", "Décalage moyen (jours, plus tard)", f'IFERROR(AVERAGEIFS({C("Décalage (j)")},{BASE},{C("Décalé")},"Chargé plus tard"),"")'),
         ("K_LastW", "Dernière semaine (lundi)", f'_xlfn.MAXIFS({C("Lundi")},{C("Visible")},1,{C("Fin réelle")},">0")'),
         ("K_W", "Dernière semaine (libellé)", 'IFERROR(INDEX(TblSemaines[Semaine],MATCH(K_LastW,TblSemaines[Lundi],0)),"—")'),
         ("K_WResp", "Respect dernière semaine", 'IFERROR(INDEX(TblSemaines[% respect],MATCH(K_LastW,TblSemaines[Lundi],0)),"")'),
@@ -997,6 +1010,18 @@ def calc_sheet(tmp, sb):
     top(107, "TblCaristes", "Cariste", eq)
     top(116, "TblTransporteurs", "Transporteur", eq)
 
+    # --- transporteurs with the most trucks loaded another day / not loaded (DU:EA)
+    dcols = ["Transporteur", "Camions", "Plus tard", "Plus tôt", "Non chargés", "Décalés"]
+    sh.set("DU1", "Rang", b)
+    for j, c in enumerate(dcols):
+        sh.set(f"{col(126 + j)}1", c, b)
+    for k in range(NDEC):
+        rr = k + 2
+        sh.set(f"DU{rr}", f'=IFERROR(LARGE(TblTransporteurs[Rang décalés],{k + 1}),"")')
+        for j, c in enumerate(dcols):
+            sh.set(f"{col(126 + j)}{rr}", f'=IF($DU{rr}="","",INDEX(TblTransporteurs[{c}],MATCH($DU{rr},'
+                                          f'TblTransporteurs[Rang décalés],0)))')
+
     xml = V2.simple_sheet_xml(sh, "FF6B7280", {1: 34, 2: 14}, freeze_row=False)
     (tmp / "xl" / "worksheets" / "sheet12.xml").write_text(xml, encoding="utf-8")
     return n
@@ -1037,7 +1062,7 @@ def dashboard(tmp, sb, dx):
         return sb.xf(size, bold, color=color, fill=CARD2 if zebra else CARD, halign=align, fmt=fmt,
                      indent=1 if align == "left" else 0)
 
-    last_row = 234
+    last_row = 256
     for r in range(1, last_row + 1):
         for c in range(1, 27):
             sh.set(f"{col(c)}{r}", None, S["bg"])
@@ -1045,7 +1070,7 @@ def dashboard(tmp, sb, dx):
          22: 12}
     for r in range(6, 13):
         H[r] = 22
-    H.update({121: 20, 122: 40, 123: 40, 124: 10})
+    H.update({121: 20, 122: 40, 123: 40, 124: 10, 165: 20, 166: 40, 167: 40, 168: 10})
     for r in range(23, last_row + 1):
         H.setdefault(r, 18)
     sh.heights.update(H)
@@ -1062,8 +1087,7 @@ def dashboard(tmp, sb, dx):
              '&K_NTr&" transporteurs   ·   "&K_NCar&" caristes"&IF(K_Excl>0,"   ·   "&K_Excl&" exclus","")',
              S["filter2"], first_style=S["filter"])
 
-    sh.block("B8:Y10", "Zone des segments (Semaine, Date, Créneau, Transporteur, Cariste) — ils sont créés par la macro "
-                       "d'installation, à lancer une seule fois : voir l'onglet Mode_emploi, étape 0.", S["note"])
+    sh.block("B8:Y10", "Les segments s'affichent ici après l'installation (voir Mode_emploi).", S["note"])
     cards_cols = [("B", "E"), ("G", "J"), ("L", "O"), ("Q", "T"), ("V", "Y")]
 
     def card(i, rows, label, value, fmt, sub, accent=BLUE, size=22, cf=None):
@@ -1125,10 +1149,9 @@ def dashboard(tmp, sb, dx):
         sh.block(f"I{r}:J{r}", f'=IF(OR({e},_Calc!M{s}=""),"",_Calc!M{s}/1440)', td(DUR, zebra=z))
         sh.block(f"K{r}:L{r}", f'=IF(OR({e},_Calc!N{s}=""),"",_Calc!N{s})', td(SMIN, zebra=z))
     CF.append((f"F25:F{24 + NCR}", [(f.replace("X", "F25"), c) for f, c in resp_cf]))
-    sh.block("B39:Y39", '="Créneau = heure de chargement prévue → fin planifiée VTTK (à défaut + "&Param_DureeCreneau&'
-                        '" min).  Respect = fin réelle ≤ fin du créneau + "&Param_Tolerance&" min.  Démarrage = début réel '
-                        '− heure prévue (moyenne).  Couleurs : vert ≥ "&TEXT(Param_ObjRespect*100,"0")&" %, orange ≥ "&'
-                        'TEXT(Param_SeuilRespect*100,"0")&" %, rouge en dessous."', S["note"])
+    sh.block("B39:Y39", '="Créneau : de l\'heure prévue à la fin du bon VTTK (sinon "&Param_DureeCreneau&" min). Respecté si '
+                        'le chargement finit au plus tard "&Param_Tolerance&" min après. Démarrage = début réel − heure prévue."',
+             S["note"])
 
     # --- weekly trend (B:L) + chart (N:Y)
     sh.block("B41:L41", f"TENDANCE PAR SEMAINE  —  {NW} dernières semaines", S["section"])
@@ -1153,10 +1176,9 @@ def dashboard(tmp, sb, dx):
     # --- causes by slot chart (B:L) + weekly TC chart (N:Y): rows 56-71
     sh.block("B56:L56", "HORS CRÉNEAU  —  début tardif ou chargement long ?", S["section"])
     sh.block("N56:Y56", "TEMPS MOYEN DE CHARGEMENT PAR SEMAINE", S["section"])
-    sh.block("B72:Y72", '="Début tardif = le retard au démarrage pèse plus que la durée (arrivée du camion ou préparation : non '
-                        'identifiable dans SAP).  Chargement long = durée au-delà du temps attendu pour ses palettes (à défaut '
-                        'l\'objectif de "&Param_ObjTC&" min).  Statut « À vérifier » (exclu du respect) : début réel à plus de "&Param_EcartMax&" h de '
-                        'l\'heure prévue ou chargement de plus de "&Param_TCMax&" min."', S["note"])
+    sh.block("B72:Y72", '="Début tardif : le chargement a commencé en retard (camion ou préparation, SAP ne permet pas de le '
+                        'savoir). Chargement long : plus long que d\'habitude pour ce nombre de palettes. À vérifier : chargé '
+                        'un autre jour ou plus de "&Param_TCMax&" min de chargement, hors calcul."', S["note"])
 
     # --- top caristes (B:L) / transporteurs (N:Y): rows 74-86
     sh.block("B74:L74", f"CARISTES  —  top {NK} par nombre de camions", S["section"])
@@ -1237,12 +1259,8 @@ def dashboard(tmp, sb, dx):
     sh.block("U114:V114", "=K_Verif", tot)
     sh.block("W114:Y114", '=IF(K_Plan=0,"",K_Verif/K_Plan)', sb.xf(10, True, color="FFFFFFFF", fill=LINE,
                                                                      halign="center", fmt=PCT))
-    sh.block("N115:Y116", "Mesure valide = temps de chargement entre 2 min et 3 h (Paramètres). « Chargé un autre jour » = "
-                          "début réel à plus de 12 h de l'heure prévue. Filtrez la colonne « Statut données » de l'onglet "
-                          "Camions pour retrouver les camions concernés.", S["note"])
-    sh.block("B118:Y118", "Camion = itinéraire + date et heure de chargement prévues  ·  Durées calculées en date + heure "
-                          "(passage de minuit géré)  ·  Heures SAP à 00:00 ignorées  ·  Cariste = « Modifié par » le plus "
-                          "fréquent des livraisons du camion.", S["note"])
+    sh.block("N115:Y116", "Temps valide : entre 2 min et 3 h. Le détail et l'action à faire dans SAP sont dans l'onglet À_vérifier.", S["note"])
+    sh.block("B118:Y118", "Un camion = un transporteur + une date et une heure prévues. Cariste = celui qui revient le plus dans les livraisons du camion.", S["note"])
 
     # --- page 3: loading time and volume (rows 120-162)
     ec_cf = [("AND(ISNUMBER(X),X<=0.5)", GOOD), ("AND(ISNUMBER(X),X<=5)", WARN), ("ISNUMBER(X)", CRIT)]
@@ -1250,20 +1268,18 @@ def dashboard(tmp, sb, dx):
              S["section"])
     P = (121, 122, 123)
     card(0, P, "PALETTES (UM) PAR CAMION", "=K_PalCam", "0.0",
-         '=IF(K_NPal=0,"aucune donnée ZM19 sur la sélection",K_Pal&" UM chargées · "&K_NPal&" camions · "&K_NMulti'
-         '&" commandes multi-UM (> "&Param_UMMulti&")")', accent=ORANGE, size=20)
+         '=IF(K_NPal=0,"pas de données ZM19 sur la sélection",K_Pal&" palettes sur "&K_NPal&" camions, dont "&K_NMulti'
+         '&" multi-UM")', accent=ORANGE, size=20)
     card(1, P, "TEMPS ATTENDU", "=K_Att", MIN,
-         '="temps moyen habituel des camions de même volume (tranche de palettes) · réel : "&IF(K_AttTC="","—",'
-         'TEXT(K_AttTC,"0")&" min")', accent=BLUE, size=20)
+         '="temps habituel pour ces volumes · réel : "&IF(K_AttTC="","—",TEXT(K_AttTC,"0")&" min")', accent=BLUE, size=20)
     card(2, P, "ÉCART AU TEMPS ATTENDU", "=K_Ecart", SMIN2,
-         '=IF(K_NEc=0,"","réel − attendu, moyenne de "&K_NEc&" camions · négatif = plus rapide que d\'habitude")',
+         '=IF(K_NEc=0,"","réel − attendu sur "&K_NEc&" camions · négatif = plus rapide")',
          accent=BLUE, size=20, cf=ec_cf)
     card(3, P, "PLUS LONGS QUE LA NORMALE", "=K_PctLong", PCT,
-         '=K_NLong&" camions dépassent leur temps attendu de plus de "&Param_EcartAttendu&" min (colonne « Plus long '
-         'que normal » de Camions)"', accent=WARN, size=20)
+         '=K_NLong&" camions à plus de "&Param_EcartAttendu&" min au-dessus de l\'attendu"', accent=WARN, size=20)
     card(4, P, "CHARGEMENTS SIMULTANÉS", "=K_PctSim", PCT,
-         '="chargés en même temps qu\'un autre camion · seul : "&IF(K_Sim0="","—",TEXT(K_Sim0,"0")&" min")'
-         '&" · avec 2 autres et + : "&IF(K_Sim2="","—",TEXT(K_Sim2,"0")&" min")', accent=GREY, size=20)
+         '="chargés en même temps qu\'un autre · seul : "&IF(K_Sim0="","—",TEXT(K_Sim0,"0")&" min")'
+         '&", à 3 et + : "&IF(K_Sim2="","—",TEXT(K_Sim2,"0")&" min")', accent=GREY, size=20)
 
     sh.block("B125:L125", "TEMPS DE CHARGEMENT PAR TRANCHE DE PALETTES (UM)", S["section"])
     sh.block("N125:Y125", "TEMPS MOYEN DE LA SÉLECTION ET TEMPS ATTENDU", S["section"])
@@ -1286,42 +1302,66 @@ def dashboard(tmp, sb, dx):
     CF.append((f"J127:J{126 + nb}", [(f.replace("X", "J127"), c) for f, c in ec_cf]))
     CF.append((f"K127:K{126 + nb}", [(f.replace("X", "K127"), c) for f, c in resp_cf]))
     sh.block(f"B{128 + nb}:L{140}",
-             '="Palettes = UM scannées dans ZM19 (une commande « une palette par article » peut compter 200 UM pour 33 '
-             'places au sol). Temps attendu = temps moyen de tous les camions de la même tranche sur toute la période '
-             '(mesures valides) : il ne bouge pas avec les segments. Écart = temps réel − temps attendu : positif = plus long '
-             'que d\'habitude pour le même volume. Couleurs : vert ≤ 0, orange ≤ +5 min, rouge au-delà."', S["note"])
+             "Palettes = UM scannées dans ZM19. Temps attendu = temps moyen des camions de la même tranche sur toute la "
+             "période (il ne change pas avec les filtres). Écart positif = plus long que d'habitude pour le même volume.",
+             S["note"])
     sh.block("B142:L142", "CHAQUE CAMION : PALETTES × TEMPS DE CHARGEMENT", S["section"])
     sh.block("N142:Y142", "RESPECT DU CRÉNEAU PAR TRANCHE DE PALETTES", S["section"])
-    sh.block("B162:Y162", "Un point = un camion (mesure valide). Ligne orange = temps attendu de sa tranche. Palettes = unités "
-                          "de manutention ZM19 converties avec l'onglet Codes_Palettes, rattachées au camion par n° de "
-                          "transport (VTTK) ou n° de livraison (LIKP).", S["note"])
+    sh.block("B162:Y162", "Un point = un camion. Ligne orange = temps attendu selon le nombre de palettes.", S["note"])
 
-    # --- page 4: activity load (rows 164-200)
-    sh.block("B164:Y164", "CHARGE DE L'ACTIVITÉ  —  le nombre de camions du jour et les chargements simultanés pèsent-ils ?",
-             S["section"])
-    sh.block("B182:Y182", f'="Les {ND} derniers jours ouvrés de la sélection. Barres = camions réalisés, lignes = temps moyen '
-                          'réel et temps attendu (selon les palettes des camions du jour). Un jour avec beaucoup de camions '
-                          'n\'est pas forcément un jour lent : regardez si la ligne bleue s\'écarte de la ligne orange."',
-             S["note"])
-    sh.block("B184:L184", "TEMPS SELON LES CHARGEMENTS SIMULTANÉS", S["section"])
-    sh.block("N184:Y184", "TEMPS MOYEN PAR JOUR DE LA SEMAINE", S["section"])
-    sh.block("B200:Y200", "Chargements simultanés = autres camions (mesure valide) dont le chargement chevauche celui du camion. "
-                          "Le temps attendu tient compte des palettes : si le temps réel le dépasse nettement, la différence "
-                          "ne vient pas du volume.", S["note"])
+    # --- shifted loadings (rows 164-184, page 3)
+    sh.block("B164:S164", "CAMIONS CHARGÉS UN AUTRE JOUR QUE PRÉVU, OU PAS CHARGÉS", S["section"])
+    sh.block("T164:Y164", '=HYPERLINK("#\'Décalés\'!A1","Voir la liste  →")', S["link"])
+    D_ = (165, 166, 167)
+    card(0, D_, "CHARGÉS UN AUTRE JOUR", "=K_Dec", INT,
+         '=IF(K_Plan=0,"",TEXT(K_Dec/K_Plan*100,"0")&" % des camions prévus")', accent=WARN, size=20)
+    card(1, D_, "CHARGÉS PLUS TARD", "=K_DTard", INT,
+         '=IF(K_DTard=0,"","dont "&K_Dec1&" le lendemain")', accent=WARN, size=20)
+    card(2, D_, "CHARGÉS PLUS TÔT", "=K_DTot", INT, "avant le jour prévu", accent=BLUE, size=20)
+    card(3, D_, "NON CHARGÉS", "=K_NonCh", INT, "prévus mais aucun chargement saisi", accent=CRIT, size=20)
+    card(4, D_, "LE PLUS CONCERNÉ", '=IF(_Calc!DV2="","—",_Calc!DV2)', "General",
+         '=IF(_Calc!DV2="","",_Calc!EA2&" camions décalés ou non chargés sur "&_Calc!DW2)', accent=GREY, size=16)
+    for rng, t, al in [("B169:D169", "Transporteur", "left"), ("E169:F169", "Camions", "center"),
+                       ("G169:H169", "Plus tard", "center"), ("I169:J169", "Plus tôt", "center"),
+                       ("K169:L169", "Non chargés", "center")]:
+        sh.block(rng, t, th(al))
+    for k in range(NDEC):
+        r, s_ = 170 + k, k + 2
+        z = k % 2 == 1
+        e = f'_Calc!$DU{s_}=""'
+        sh.block(f"B{r}:D{r}", f'=IF({e},"",_Calc!DV{s_})', td(align="left", zebra=z, bold=True))
+        sh.block(f"E{r}:F{r}", f'=IF({e},"",_Calc!DW{s_})', td(INT, zebra=z, color=TXT2))
+        sh.block(f"G{r}:H{r}", f'=IF({e},"",_Calc!DX{s_})', td(INT, zebra=z, color="FFFDE68A"))
+        sh.block(f"I{r}:J{r}", f'=IF({e},"",_Calc!DY{s_})', td(INT, zebra=z))
+        sh.block(f"K{r}:L{r}", f'=IF({e},"",_Calc!DZ{s_})', td(INT, zebra=z, color="FFFCA5A5"))
+    sh.block("N169:Y178", '="Chargé un autre jour : le chargement a commencé un autre jour que prévu, avec plus de "'
+                          '&Param_EcartMax&" h d\'écart (camion venu plus tard ou plus tôt, ou chargement décalé).\n\n'
+                          'Non chargé : prévu mais rien n\'est saisi dans SAP (pas venu, annulé ou oubli de saisie).\n\n'
+                          'Ces camions ne comptent pas dans le respect des créneaux."', S["note"])
 
-    # --- slots + same-volume comparison (rows 201-233, still page 4)
-    sh.block("B202:Y202", "TEMPS MOYEN PAR CRÉNEAU  —  réel et attendu selon les palettes", S["section"])
-    sh.block("B219:Y219", "À VOLUME ÉGAL  —  écart au temps attendu (positif = plus long que la normale pour les mêmes palettes)",
+    # --- page 4: activity load (rows 186-222)
+    sh.block("B186:Y186", "CHARGE DE L'ACTIVITÉ  —  le nombre de camions du jour et les chargements simultanés pèsent-ils ?",
              S["section"])
-    for rng, t, al in [("B220:C220", "Cariste", "left"), ("D220", "Camions", "center"), ("E220", "Pal/cam", "center"),
-                       ("F220:G220", "TC moyen", "center"), ("H220:I220", "Attendu", "center"),
-                       ("J220:K220", "Écart", "center"), ("L220", "> normal", "center"),
-                       ("N220:P220", "Transporteur", "left"), ("Q220", "Camions", "center"), ("R220", "Pal/cam", "center"),
-                       ("S220:T220", "TC moyen", "center"), ("U220:V220", "Attendu", "center"),
-                       ("W220:X220", "Écart", "center"), ("Y220", "> normal", "center")]:
+    sh.block("B204:Y204", f"Les {ND} derniers jours ouvrés de la sélection. Barres = camions du jour. Bleu = temps moyen "
+                          "réel, orange = temps attendu selon les palettes. Bleu au-dessus = journée plus lente que "
+                          "prévu pour son volume.", S["note"])
+    sh.block("B206:L206", "TEMPS SELON LES CHARGEMENTS SIMULTANÉS", S["section"])
+    sh.block("N206:Y206", "TEMPS MOYEN PAR JOUR DE LA SEMAINE", S["section"])
+    sh.block("B222:Y222", "Chargés en même temps = autres camions en chargement sur la même période. Orange = temps attendu selon les palettes.", S["note"])
+
+    # --- slots + same-volume comparison (rows 223-255, still page 4)
+    sh.block("B224:Y224", "TEMPS MOYEN PAR CRÉNEAU  —  réel et attendu selon les palettes", S["section"])
+    sh.block("B241:Y241", "À VOLUME ÉGAL  —  écart au temps attendu (positif = plus long que la normale pour les mêmes palettes)",
+             S["section"])
+    for rng, t, al in [("B242:C242", "Cariste", "left"), ("D242", "Camions", "center"), ("E242", "Pal/cam", "center"),
+                       ("F242:G242", "TC moyen", "center"), ("H242:I242", "Attendu", "center"),
+                       ("J242:K242", "Écart", "center"), ("L242", "> normal", "center"),
+                       ("N242:P242", "Transporteur", "left"), ("Q242", "Camions", "center"), ("R242", "Pal/cam", "center"),
+                       ("S242:T242", "TC moyen", "center"), ("U242:V242", "Attendu", "center"),
+                       ("W242:X242", "Écart", "center"), ("Y242", "> normal", "center")]:
         sh.block(rng, t, th(al))
     for k in range(NK):
-        r, s_ = 221 + k, k + 2
+        r, s_ = 243 + k, k + 2
         z = k % 2 == 1
         for cols_, base in [(("B:C", "D", "E", "F:G", "H:I", "J:K", "L"), 107),
                             (("N:P", "Q", "R", "S:T", "U:V", "W:X", "Y"), 116)]:
@@ -1334,11 +1374,10 @@ def dashboard(tmp, sb, dx):
             for c_, f_, st_ in zip(cols_, fm, sty):
                 c1, c2 = (c_.split(":") + [c_])[:2]
                 sh.block(f"{c1}{r}:{c2}{r}" if c1 != c2 else f"{c1}{r}", f_, st_)
-    for x in ("J221", "W221"):
-        CF.append((f"{x}:{x[0]}{220 + NK}", [(f.replace("X", x), c) for f, c in ec_cf]))
-    sh.block("B232:Y233", "Top 10 par nombre de camions de la sélection. Écart = moyenne de (temps réel − temps attendu de la "
-                          "tranche de palettes du camion) : compare caristes et transporteurs à volume égal. > normal = part "
-                          "des camions qui dépassent leur temps attendu de plus de l'écart toléré (Paramètres).", S["note"])
+    for x in ("J243", "W243"):
+        CF.append((f"{x}:{x[0]}{242 + NK}", [(f.replace("X", x), c) for f, c in ec_cf]))
+    sh.block("B254:Y255", '="Top 10 par nombre de camions. Écart = temps réel − temps attendu, en moyenne. > normal = part '
+             'des camions qui dépassent l\'attendu de plus de "&Param_EcartAttendu&" min."', S["note"])
 
     # --- XML
     widths = {1: 2.5}
@@ -1361,7 +1400,7 @@ def dashboard(tmp, sb, dx):
     tail = ('<pageMargins left="0.25" right="0.25" top="0.3" bottom="0.3" header="0.2" footer="0.2"/>'
             '<pageSetup paperSize="9" orientation="portrait" fitToHeight="0"/>'
             '<rowBreaks count="3" manualBreakCount="3"><brk id="55" max="16383" man="1"/>'
-            '<brk id="118" max="16383" man="1"/><brk id="163" max="16383" man="1"/></rowBreaks>'
+            '<brk id="118" max="16383" man="1"/><brk id="185" max="16383" man="1"/></rowBreaks>'
             '<drawing r:id="rId1"/>')
     xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
            f'<worksheet {WS_NS}><sheetPr><tabColor rgb="FF338CED"/><pageSetUpPr fitToPage="1"/></sheetPr>'
@@ -1509,20 +1548,20 @@ def charts_drawing_slicers(tmp):
                      [("Camions", f"_Calc!$CJ$2:$CJ${ND + 1}", GREY[2:])],
                      [("Temps moyen réel", f"_Calc!$CL$2:$CL${ND + 1}", BLUE[2:]),
                       ("Temps attendu (palettes)", f"_Calc!$CM$2:$CM${ND + 1}", ORANGE[2:])], "0", '0" min"'),
-         (1, 165), (25, 181)),
+         (1, 187), (25, 203)),
         (lbl_fmt(V2.bar_chart("Temps moyen selon le nombre de camions chargés en même temps", "_Calc!$CQ$2:$CQ$4",
                               [("TC moyen", "_Calc!$CS$2:$CS$4", BLUE[2:]),
                                ("Temps attendu", "_Calc!$CT$2:$CT$4", ORANGE[2:])], '0" min"', labels=True), '0" min"'),
-         (1, 185), (12, 199)),
+         (1, 207), (12, 221)),
         (lbl_fmt(V2.bar_chart("Temps moyen par jour de la semaine", f"_Calc!$CW$2:$CW${len(WEEKDAYS) + 1}",
                               [("TC moyen", f"_Calc!$CY$2:$CY${len(WEEKDAYS) + 1}", BLUE[2:]),
                                ("Temps attendu", f"_Calc!$CZ$2:$CZ${len(WEEKDAYS) + 1}", ORANGE[2:])], '0" min"',
                               labels=True), '0" min"'),
-         (13, 185), (25, 199)),
+         (13, 207), (25, 221)),
         (lbl_fmt(V2.bar_chart("Temps moyen par créneau : réel et attendu selon les palettes", f"_Calc!$D$2:$D${n2}",
                               [("TC moyen", f"_Calc!$P$2:$P${n2}", BLUE[2:]),
                                ("Temps attendu", f"_Calc!$Q$2:$Q${n2}", ORANGE[2:])], '0" min"', labels=True), '0" min"'),
-         (1, 203), (25, 217)),
+         (1, 225), (25, 239)),
         (V2.bar_chart("Camions par tranche de temps de chargement", "_Calc!$AC$2:$AC$7",
                       [("Camions", "_Calc!$AD$2:$AD$7", BLUE[2:])], "0", labels=True),
          (1, 106), (12, 117)),
@@ -1889,7 +1928,7 @@ def main(src, dst, zm_path=None):
     sb.save()
     ct_charts, seg_names = charts_drawing_slicers(tmp)
     for pp in ("sheet1.xml", "sheet2.xml", "sheet3.xml", "sheet4.xml", "sheet5.xml", "sheet6.xml", "sheet12.xml",
-               "sheet13.xml", "sheet14.xml", "sheet15.xml", "sheet16.xml"):
+               "sheet13.xml", "sheet14.xml", "sheet15.xml", "sheet16.xml", "sheet17.xml"):
         f = ws / pp
         f.write_text(resolve_sheet_xml(f.read_text(encoding="utf-8")), encoding="utf-8")
 

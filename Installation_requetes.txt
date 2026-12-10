@@ -148,7 +148,7 @@ Private Sub Segment(lo As ListObject, d As Worksheet, champ As String, titre As 
     sl.Style = "SlicerStyleDark1"
     sl.NumberOfColumns = nbCol
     ' mêmes segments en haut des feuilles de détail
-    For Each nm In Array("Hors_créneau", "À_vérifier")
+    For Each nm In Array("Hors_créneau", "À_vérifier", "Décalés")
         Err.Clear
         Set w2 = ThisWorkbook.Worksheets(nm)
         Set sl = sc.Slicers.Add(w2, , , titre, w2.Range("B5").Top, w2.Range("B5").Left + idx * 150, 145, w2.Range("B5:B9").Height)
