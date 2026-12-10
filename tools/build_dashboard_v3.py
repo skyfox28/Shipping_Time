@@ -63,6 +63,8 @@ EPOCH = dt.datetime(1899, 12, 30)
 # sheet order: (name, part, state)
 SHEETS = [
     ("Dashboard", "sheet1.xml", None),
+    ("Hors_créneau", "sheet15.xml", None),
+    ("À_vérifier", "sheet16.xml", None),
     ("Mode_emploi", "sheet11.xml", None),
     ("Paramètres", "sheet7.xml", None),
     ("Camions", "sheet2.xml", None),
@@ -275,6 +277,8 @@ def camions_sheet(tmp, sb, cam):
                            f'N({r("Fin vers sortie (min)")})<-5),"Sortie march. avant fin","OK")))))))'),
         ("Rang hors", f'IF(AND({r("Visible")}=1,{r("Statut créneau")}="Hors créneau"),'
                       f'{r("Dépassement (min)")}+ROW()/100000,"")'),
+        ("Rang vérif", f'IF(AND({r("Visible")}=1,{r("Statut données")}<>"OK",{r("Statut données")}<>"Exclu"),ROW(),"")'),
+        ("Rang hors date", f'IF(AND({r("Visible")}=1,{r("Statut créneau")}="Hors créneau"),ROW(),"")'),
         ("Visible", f'SUBTOTAL(103,{r("Clé")})'),  # row hidden by a slicer -> 0
     ]
     k = table_styles(sb)
@@ -286,7 +290,7 @@ def camions_sheet(tmp, sb, cam):
           "Process (min)": k["min"], "Exclu": k["flag"], "Rang hors": k["grey"], "Visible": k["flag"],
           "Semaine": k["txt"], "Créneau": k["txt"], "Palettes": k["int"], "Min / palette": k["min1"],
           "Analyse pal.": k["flag"], "Pal. (graph)": k["grey"], "TC (graph)": k["grey"], "Pal×TC": k["grey"],
-          "Pal²": k["grey"], "TC²": k["grey"]}
+          "Pal²": k["grey"], "TC²": k["grey"], "Rang vérif": k["grey"], "Rang hors date": k["grey"]}
     w = {"Clé": 24, "Date": 11, "Semaine": 10, "Lundi": 11, "Transporteur": 13, "Créneau": 9, "Heure créneau": 8,
          "Début prévu": 15, "Fin prévue VTTK": 15, "Début réel": 15, "Fin réelle": 15, "Début transport": 15,
          "Sortie marchandise": 15, "Cariste": 12, "Nb livraisons": 9, "Nb bons VTTK": 9, "Nb colis": 8,
@@ -460,6 +464,117 @@ def codes_sheet(tmp, sb):
         f'totalsRowShown="0"><autoFilter ref="B5:F{last}"/><tableColumns count="{len(hdr)}">{cols}</tableColumns>'
         '<tableStyleInfo name="TableStyleLight9" showFirstColumn="0" showLastColumn="0" showRowStripes="1" '
         'showColumnStripes="0"/></table>', encoding="utf-8")
+
+
+ACTIONS = [  # Statut données -> what to correct in SAP
+    ("Sans bon VTTK", "Aucun bon de chargement VTTK pour cet itinéraire / horaire : créer ou corriger le bon (heure planifiée)."),
+    ("Sans livraison LIKP", "Bon VTTK sans livraison LIKP au même horaire : vérifier la date / heure de chargement des livraisons."),
+    ("Chargement non saisi", "Début ou fin de chargement réel non saisi dans VTTK : compléter les heures."),
+    ("Chargé un autre jour", "Début réel à plus de 12 h de l'heure prévue : vérifier la date de début réel (ou replanifier)."),
+    ("Durée à vérifier", "Temps de chargement < 2 min ou > 3 h : corriger l'heure de début ou de fin de chargement."),
+    ("Sortie march. avant fin", "Sortie marchandise LIKP avant la fin de chargement VTTK : vérifier les heures saisies."),
+]
+
+
+def detail_sheet(tmp, sb, *, part, title, intro, rank, n, cols, tab, count_formula, cf=None, row_h=None):
+    """List of trucks (one per row) taken from TblCamions with LARGE(rank) - follows the slicers."""
+    sh = Sheet()
+    t = sb.xf(16, True, color="FF1F4E79")
+    sub = sb.xf(10, italic=True, color="FF6B7280")
+    cnt = sb.xf(12, True, color="FFDC3C3D")
+    h = sb.xf(10, True, color="FFFFFFFF", fill="FF1F4E79", halign="center", valign="center", wrap=True)
+    bd = {"bottom": ("thin", "FFE5E7EB")}
+    sh.set("B1", title, t)
+    sh.set("B2", intro, sub)
+    sh.set("B3", count_formula, cnt)
+    sh.set(f"{col(len(cols))}1", '=HYPERLINK("#Dashboard!A1","← Retour au Dashboard")',
+           sb.xf(10, True, color="FF338CED", halign="right"))
+    sh.set("A4", "", None)
+    for j, (hd, _f, _fmt, _w, _al) in enumerate(cols):
+        sh.set(f"{col(2 + j)}4", hd, h)
+    styles = {}
+    for r in range(5, 5 + n):
+        k = r - 4
+        sh.set(f"A{r}", f'=IFERROR(LARGE({C(rank)},{k}),"")', sb.xf(8, color="FFFFFFFF"))
+        if row_h:
+            sh.heights[r] = row_h
+        for j, (hd, f, fmt, _w, al) in enumerate(cols):
+            key = (fmt, al)
+            if key not in styles:
+                styles[key] = (sb.xf(9, color=BLACK, fmt=fmt, wrap=True, border=bd) if al == "wrap"
+                               else sb.xf(10, color=BLACK, fmt=fmt, halign=al, border=bd))
+            body = f.replace("ROWREF", f"$A{r}").replace("ROWNUM", str(r))
+            sh.set(f"{col(2 + j)}{r}", f'=IF($A{r}="","",{body})', styles[key])
+    widths = {1: 3}
+    widths.update({2 + j: w for j, (_h, _f, _fmt, w, _al) in enumerate(cols)})
+    sh.heights[1] = 26
+    sh.heights[4] = 30
+    last = col(1 + len(cols))
+    cf_xml = ""
+    if cf:
+        prio = 1
+        for sqref_col, rules in cf:
+            c_ = col(2 + sqref_col)
+            cf_xml += f'<conditionalFormatting sqref="{c_}5:{c_}{4 + n}">'
+            for f, dxf in rules:
+                cf_xml += (f'<cfRule type="expression" dxfId="{dxf}" priority="{prio}" stopIfTrue="1">'
+                           f'<formula>{escape(f.replace("X", f"{c_}5"))}</formula></cfRule>')
+                prio += 1
+            cf_xml += "</conditionalFormatting>"
+    xml = V2.simple_sheet_xml(sh, tab, widths, freeze_row=False, gridlines=False,
+                              extra_tail=cf_xml + '<pageMargins left="0.25" right="0.25" top="0.4" bottom="0.4" '
+                              'header="0.2" footer="0.2"/><pageSetup paperSize="9" orientation="landscape" '
+                              'fitToHeight="0"/>')
+    xml = xml.replace(f'<tabColor rgb="{tab}"/></sheetPr>', f'<tabColor rgb="{tab}"/><pageSetUpPr fitToPage="1"/></sheetPr>', 1)
+    xml = xml.replace('workbookViewId="0">', 'workbookViewId="0"><pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" '
+                      'state="frozen"/><selection pane="bottomLeft" activeCell="B5" sqref="B5"/>', 1)
+    (tmp / "xl" / "worksheets" / part).write_text(xml, encoding="utf-8")
+    return f"$A$4:${last}${4 + n}"
+
+
+def detail_sheets(tmp, sb, dx):
+    I = lambda c: f"INDEX({C(c)},ROWREF)"  # noqa: E731
+    Tx = lambda c: f'{I(c)}&""'  # noqa: E731  text: empty cell -> "" (not 0)
+    Nu = lambda c: f'IF(ISNUMBER({I(c)}),{I(c)},"")'  # noqa: E731
+    back = '=HYPERLINK("#Dashboard!A1","← Retour au Dashboard")'
+    hors_cols = [
+        ("Date", I("Date"), DATE, 11, "center"), ("Créneau", Tx("Créneau"), "General", 8, "center"),
+        ("Transporteur", Tx("Transporteur"), "General", 13, None), ("Cariste", Tx("Cariste"), "General", 12, None),
+        ("Fin créneau", Nu("Fin créneau"), "hh:mm", 9, "center"), ("Début réel", Nu("Début réel"), "hh:mm", 9, "center"),
+        ("Fin réelle", Nu("Fin réelle"), "hh:mm", 9, "center"),
+        ("Dépassement", f'{I("Dépassement (min)")}/1440', DUR, 13, "center"),
+        ("Retard au démarrage", Nu("Démarrage (min)"), SMIN2, 11, "center"),
+        ("Temps de chargement", f'IF({I("TC (min)")}="","",{I("TC (min)")}/1440)', DUR, 11, "center"),
+        ("Palettes", f'IF({I("Palettes")}="","",{I("Palettes")})', "0", 9, "center"),
+        ("Cause", Tx("Cause"), "General", 17, None), ("N° transports", Tx("N° transports"), "General", 26, None),
+    ]
+    detail_sheet(tmp, sb, part="sheet15.xml", title="Camions hors créneau — détail",
+                 intro="Fin de chargement plus de « tolérance » minutes après la fin du créneau. Liste du plus récent au "
+                       "plus ancien ; elle suit les segments du Dashboard.",
+                 rank="Rang hors date", n=400, cols=hors_cols, tab="FFDC3C3D",
+                 count_formula='=K_Hors&" camions hors créneau dans la sélection  ·  démarrage tardif : "&K_DT&'
+                               '"  ·  chargement long : "&K_CL',
+                 cf=[(11, [('X="Démarrage tardif"', dx["FFF4A26B"]), ('X="Chargement long"', dx["FF93C5FD"])])])
+    act = '""'
+    for lab, a in reversed(ACTIONS):
+        act = f'IF(STATUT="{lab}","{a}",{act})'
+    verif_cols = [
+        ("Date", I("Date"), DATE, 11, "center"), ("Créneau", Tx("Créneau"), "General", 8, "center"),
+        ("Transporteur", Tx("Transporteur"), "General", 13, None), ("Cariste", Tx("Cariste"), "General", 12, None),
+        ("Problème", Tx("Statut données"), "General", 20, None),
+        ("Action à mener dans SAP", act.replace("STATUT", "$F" + "ROWNUM"), "General", 58, "wrap"),
+        ("Début réel", Nu("Début réel"), DTM, 14, "center"), ("Fin réelle", Nu("Fin réelle"), DTM, 14, "center"),
+        ("Temps de chargement (min)", Nu("TC (min)"), "0", 11, "center"),
+        ("Livraisons LIKP", I("Nb livraisons"), "0", 9, "center"), ("Bons VTTK", I("Nb bons VTTK"), "0", 9, "center"),
+        ("N° transports", Tx("N° transports"), "General", 26, None),
+    ]
+    detail_sheet(tmp, sb, part="sheet16.xml", title="Saisies à vérifier — détail par camion",
+                 intro="Camions dont les données SAP sont incomplètes ou incohérentes, avec l'action à mener. Liste du plus "
+                       "récent au plus ancien ; elle suit les segments du Dashboard.",
+                 rank="Rang vérif", n=600, cols=verif_cols, tab="FFFBB315",
+                 count_formula='=K_Verif&" camions à vérifier dans la sélection"',
+                 cf=[(4, [('X<>""', dx["FFDC3C3D"])])], row_h=26)
+    return back
 
 
 def params_sheet(tmp, sb):
@@ -783,6 +898,7 @@ def dashboard(tmp, sb, dx):
         "filter2": sb.xf(10, True, color="FFBFDBFE", fill=CARD),
         "section": sb.xf(10, True, color=TXT2, fill=BG, valign="bottom", border={"bottom": ("thin", LINE)}),
         "note": sb.xf(8, italic=True, color=TXT2, fill=BG, valign="top", wrap=True),
+        "link": sb.xf(9, True, color="FF60A5FA", fill=BG, halign="right", valign="bottom", border={"bottom": ("thin", LINE)}),
     }
 
     def card_styles(accent):
@@ -808,7 +924,7 @@ def dashboard(tmp, sb, dx):
     for r in range(1, last_row + 1):
         for c in range(1, 27):
             sh.set(f"{col(c)}{r}", None, S["bg"])
-    H = {1: 10, 2: 36, 3: 20, 4: 24, 5: 8, 13: 12, 14: 22, 15: 20, 16: 40, 17: 28, 18: 8, 19: 20, 20: 34, 21: 28,
+    H = {1: 10, 2: 36, 3: 20, 4: 24, 5: 8, 13: 12, 14: 22, 15: 20, 16: 40, 17: 34, 18: 8, 19: 20, 20: 34, 21: 34,
          22: 12}
     for r in range(6, 13):
         H[r] = 22
@@ -873,7 +989,7 @@ def dashboard(tmp, sb, dx):
     card(2, B, "FIN CHARGEMENT → SORTIE", "=K_FS", DUR, "moyenne : fin de chargement → sortie marchandise", size=18)
     card(3, B, "PROCESS TOTAL", "=K_Proc", DUR, "début chargement → sortie march.", size=18)
     card(4, B, "SAISIES À VÉRIFIER", "=K_Verif", INT,
-         '="dont "&K_MesInv&" durées hors "&Param_TCMin&" min – "&Param_TCMax&" min · détail : onglet Camions"', accent=WARN, size=18)
+         '="dont "&K_MesInv&" durées hors "&Param_TCMin&" min – "&Param_TCMax&" min · détail et actions : onglet À_vérifier"', accent=WARN, size=18)
 
     # --- créneaux table (B:L) + chart (N:Y)
     sh.block("B23:L23", "RESPECT DES CRÉNEAUX PAR HORAIRE", S["section"])
@@ -957,7 +1073,8 @@ def dashboard(tmp, sb, dx):
     CF.append((f"I76:I{75 + NK}", [(f.replace("X", "I76"), c) for f, c in p45_cf]))
 
     # --- top hors créneau: rows 88-104
-    sh.block("B88:Y88", f"CAMIONS HORS CRÉNEAU  —  les {NH} plus gros dépassements de la sélection", S["section"])
+    sh.block("B88:S88", f"CAMIONS HORS CRÉNEAU  —  les {NH} plus gros dépassements de la sélection", S["section"])
+    sh.block("T88:Y88", '=HYPERLINK("#\'Hors_créneau\'!A1","Voir les "&K_Hors&" camions hors créneau  →")', S["link"])
     hdrs = [("B89:C89", "Date", "left"), ("D89", "Créneau", "center"), ("E89:F89", "Transporteur", "left"),
             ("G89:H89", "Cariste", "left"), ("I89:J89", "Fin créneau", "center"), ("K89:L89", "Début réel", "center"),
             ("M89:N89", "Fin réelle", "center"), ("O89:P89", "Dépassement", "center"), ("Q89:R89", "Démarrage", "center"),
@@ -983,7 +1100,8 @@ def dashboard(tmp, sb, dx):
 
     # --- distribution (B:L) + data quality (N:Y): rows 106-117
     sh.block("B106:L106", "TEMPS DE CHARGEMENT  —  répartition des mesures valides", S["section"])
-    sh.block("N106:Y106", "QUALITÉ DES DONNÉES  —  saisies à vérifier", S["section"])
+    sh.block("N106:U106", "QUALITÉ DES DONNÉES  —  saisies à vérifier", S["section"])
+    sh.block("V106:Y106", '=HYPERLINK("#\'À_vérifier\'!A1","Détail et actions  →")', S["link"])
     for rng, t, al in [("N107:T107", "Statut données", "left"), ("U107:V107", "Camions", "center"),
                        ("W107:Y107", "Part", "center")]:
         sh.block(rng, t, th(al))
@@ -1097,11 +1215,17 @@ def dashboard(tmp, sb, dx):
 
 
 # ================================================================ charts
-def line_multi(title, cat, series, val_fmt, val_max=None):
-    """series: (name, ref, color, dashed)"""
+def line_multi(title, cat, series, val_fmt, val_max=None, labels=None):
+    """series: (name, ref, color, dashed); labels: number format of the data labels of the first series"""
     sers = ""
     for i, (n, v, c, dash) in enumerate(series):
         s = V2._ser(i, n, cat, v, c, "line")
+        if labels and i == 0:
+            dl = (f'<c:dLbls><c:numFmt formatCode="{escape(labels, {chr(34): "&quot;"})}" sourceLinked="0"/>'
+                  '<c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>' + V2._txpr(750, "E5E7EB")
+                  + '<c:dLblPos val="t"/><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/>'
+                  '<c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls>')
+            s = s.replace("<c:cat>", dl + "<c:cat>", 1)
         if dash:
             s = s.replace('<a:round/></a:ln>', '<a:prstDash val="dash"/><a:round/></a:ln>')
             s = re.sub(r"<c:marker>.*?</c:marker>", '<c:marker><c:symbol val="none"/></c:marker>', s, flags=re.S)
@@ -1169,7 +1293,7 @@ def charts_drawing_slicers(tmp):
          (13, 23), (25, 38)),
         (line_multi("% respect du créneau par semaine", f"_Calc!$AA$2:$AA${w2}",
                     [("% respect", f"_Calc!$U$2:$U${w2}", GOOD[2:], False),
-                     ("Objectif", f"_Calc!$V$2:$V${w2}", GREY[2:], True)], "0%", val_max=1),
+                     ("Objectif", f"_Calc!$V$2:$V${w2}", GREY[2:], True)], "0%", val_max=1, labels="0%"),
          (13, 41), (25, 55)),
         (V2.bar_chart("Hors créneau par créneau : cause", f"_Calc!$D$2:$D${n2}",
                       [("Démarrage tardif", f"_Calc!$K$2:$K${n2}", ORANGE[2:]),
@@ -1177,7 +1301,7 @@ def charts_drawing_slicers(tmp):
          (1, 56), (12, 71)),
         (line_multi("Temps moyen de chargement par semaine (min)", f"_Calc!$AA$2:$AA${w2}",
                     [("TC moyen", f"_Calc!$W$2:$W${w2}", BLUE[2:], False),
-                     ("Objectif", f"_Calc!$X$2:$X${w2}", GREY[2:], True)], '0" min"'),
+                     ("Objectif", f"_Calc!$X$2:$X${w2}", GREY[2:], True)], '0" min"', labels="0"),
          (13, 56), (25, 71)),
         (lbl_fmt(V2.bar_chart("Temps moyen de chargement par tranche de palettes (min)", f"_Calc!$BP$2:$BP${nb}",
                               [("TC moyen", f"_Calc!$BZ$2:$BZ${nb}", ORANGE[2:])], '0" min"', labels=True), '0" min"'),
@@ -1541,10 +1665,11 @@ def main(src, dst, zm_path=None):
     knames = calc_sheet(tmp, sb)
     guide_sheet(tmp, sb)
     last_row = dashboard(tmp, sb, dx)
+    detail_sheets(tmp, sb, dx)
     sb.save()
     ct_charts, seg_names = charts_drawing_slicers(tmp)
     for pp in ("sheet1.xml", "sheet2.xml", "sheet3.xml", "sheet4.xml", "sheet5.xml", "sheet6.xml", "sheet12.xml",
-               "sheet13.xml", "sheet14.xml"):
+               "sheet13.xml", "sheet14.xml", "sheet15.xml", "sheet16.xml"):
         f = ws / pp
         f.write_text(resolve_sheet_xml(f.read_text(encoding="utf-8")), encoding="utf-8")
 
