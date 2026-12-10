@@ -388,11 +388,13 @@ def zm19_sheet(tmp, sb, zm):
     r = lambda c: this(T, c)  # noqa: E731
     m = f'MATCH({r("Code palette")},CodesPalettes[Code],0)'
     calc = [("Nb palettes", f'IFERROR(INDEX(CodesPalettes[Nb palettes],{m}),1)'),
-            ("Code connu", f'IF(ISNUMBER({m}),1,0)')]
+            ("Code connu", f'IF(ISNUMBER({m}),1,0)'),
+            ("Rattachée", f'IF(OR(COUNTIF(VTTK_DATA[Nº du transport],{r("N° transport")})>0,'
+                          f'COUNTIF(LIKP_DATA[Livraison],{r("Livraison")})>0),1,0)')]
     k = table_styles(sb)
-    st = {"Date": k["date"], "Nb palettes": k["int"], "Code connu": k["flag"]}
+    st = {"Date": k["date"], "Nb palettes": k["int"], "Code connu": k["flag"], "Rattachée": k["flag"]}
     w = {"UM": 13, "Code palette": 10, "Livraison": 12, "N° transport": 13, "Date": 11, "Destinataire": 34,
-         "Nb palettes": 9, "Code connu": 8}
+         "Nb palettes": 9, "Code connu": 8, "Rattachée": 9}
     rows = zm[PQ.ZM19_COLS].astype(object).where(zm[PQ.ZM19_COLS].notna(), None).values.tolist()
     return query_table_parts(tmp, sb, part="sheet14.xml", sheet="ZM19_DATA", tname=T, data=(PQ.ZM19_COLS, rows),
                              calc=calc, styles=st, widths=w, tab="FFE76624", hstyle=k["head"], cstyle=k["chead"])
@@ -421,12 +423,17 @@ def codes_sheet(tmp, sb):
         sh.set(f"C{i}", d, txt)
         sh.set(f"D{i}", nb, num)
         sh.set(f"E{i}", site, txt)
-        sh.set(f"F{i}", "=COUNTIF(TblZM19[Code palette],CodesPalettes[[#This Row],[Code]])", cnt)
+        sh.set(f"F{i}", "=COUNTIFS(TblZM19[Code palette],CodesPalettes[[#This Row],[Code]],TblZM19[Rattachée],1)", cnt)
     last = 5 + n
     sh.set(f"H5", "UM au code inconnu", h)
     sh.set(f"H6", "=K_ZInc", sb.xf(14, True, color="FFDC3C3D", halign="center", fmt="0"))
     sh.set(f"H7", "comptées 1 palette chacune — ajoutez leur code dans le tableau", sb.xf(9, italic=True,
                                                                                          color="FF6B7280", wrap=True))
+    sh.set("H9", "UM ignorées", h)
+    sh.set("H10", "=K_ZHors", sb.xf(14, True, color="FF6B7280", halign="center", fmt="0"))
+    sh.set("H11", "livraison et transport absents des fichiers LIKP / VTTK : pas comptées", sb.xf(9, italic=True,
+                                                                                               color="FF6B7280", wrap=True))
+    sh.heights[11] = 40
     sh.heights[3] = 44
     sh.heights[7] = 40
     tail = '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>'
@@ -496,7 +503,8 @@ GUIDE = [
     ("Palettes : chaque ligne ZM19 est une unité de manutention ; son code support (FE025 = 1 palette Europe, "
      "FE050 = 2, FA000 = 0…) donne le nombre de palettes (onglet Codes_Palettes, modifiable). Elle est rattachée "
      "au camion par le n° de transport (VTTK) et, à défaut, par le n° de livraison (LIKP). Min / palette = temps "
-     "de chargement ÷ palettes (mesures valides seulement).", ""),
+     "de chargement ÷ palettes (mesures valides seulement). Les UM dont ni le transport ni la livraison ne sont "
+     "dans les fichiers LIKP / VTTK sont ignorées (colonne Rattachée = 0 dans ZM19_DATA).", ""),
     ("Chaîne de calcul : LIKP_DATA + VTTK_DATA + ZM19_DATA (fichiers SAP) → requête Camions_PQ (un camion par ligne, date et "
      "heure complètes) → onglet Camions → tableaux de stats → Dashboard. Aucune limite de lignes.", ""),
     ("2. Le tableau de bord", "h"),
@@ -600,8 +608,9 @@ def calc_sheet(tmp, sb):
         ("K_PalCam", "Palettes / camion", 'IF(K_NPal=0,"",K_Pal/K_NPal)'),
         ("K_MinPal", "Minutes / palette", f'IFERROR(SUMIFS({C("TC (min)")},{BASE},{C("Mesure valide")},1,{C("Palettes")},">0")'
                                           f'/SUMIFS({C("Palettes")},{BASE},{C("Mesure valide")},1,{C("Palettes")},">0"),"")'),
-        ("K_NZ", "UM ZM19", 'COUNTA(TblZM19[UM])-1'),
-        ("K_ZInc", "UM ZM19 au code inconnu", 'COUNTIFS(TblZM19[Code connu],0)'),
+        ("K_NZ", "UM ZM19 rattachées", 'COUNTIFS(TblZM19[Rattachée],1)'),
+        ("K_ZHors", "UM ZM19 hors LIKP / VTTK", 'COUNTIFS(TblZM19[Rattachée],0)'),
+        ("K_ZInc", "UM ZM19 au code inconnu", 'COUNTIFS(TblZM19[Code connu],0,TblZM19[Rattachée],1)'),
         ("K_LastW", "Dernière semaine (lundi)", f'_xlfn.MAXIFS({C("Lundi")},{C("Visible")},1,{C("Fin réelle")},">0")'),
         ("K_W", "Dernière semaine (libellé)", 'IFERROR(INDEX(TblSemaines[Semaine],MATCH(K_LastW,TblSemaines[Lundi],0)),"—")'),
         ("K_WResp", "Respect dernière semaine", 'IFERROR(INDEX(TblSemaines[% respect],MATCH(K_LastW,TblSemaines[Lundi],0)),"")'),
@@ -760,7 +769,7 @@ def dashboard(tmp, sb, dx):
     sh.block("B2:P2", "Shipping Loading — Tableau de bord des chargements", S["title"])
     sh.block("Q2:Y2", f'=IF(ISNUMBER(K_DataMax),"Données jusqu\'au "&{date_txt("K_DataMax")}&" "&TEXT(K_DataMax,"hh:mm"),"")',
              S["right"])
-    sh.block("B3:P3", '=K_NL&" livraisons LIKP  ·  "&K_NV&" bons VTTK  ·  "&K_NZ&" UM ZM19  ·  "&K_NCam&" camions"', S["sub"])
+    sh.block("B3:P3", '=K_NL&" livraisons LIKP  ·  "&K_NV&" bons VTTK  ·  "&K_NZ&" UM ZM19 rattachées  ·  "&K_NCam&" camions"', S["sub"])
     sh.block("Q3:Y3", "Actualisation automatique à l'ouverture  ·  Données > Actualiser tout", S["right_i"])
     sh.block("B4:Y4", '="Sélection   ·   "&IF(ISNUMBER(K_Dmin),IF(K_Dmin=K_Dmax,' + date_txt("K_Dmin") + ',' + dm("K_Dmin")
              + '&" → "&' + date_txt("K_Dmax") + '),"aucune donnée")&"   ·   "&K_Plan&" camions planifiés   ·   "'
